@@ -34,8 +34,12 @@ def _expanded_roi(roi: pymupdf.Rect, page: pymupdf.Page) -> pymupdf.Rect:
     )
 
 
+_MAX_TILT = math.tan(math.radians(5.0))  # izgara cizgileri sayfaya gore hafif egik olabilir (yakinsama / 90°'ye yuvarlama)
+
+
 def _visible_segments(page: pymupdf.Page, horizontal: bool, roi: pymupdf.Rect):
-    """Extract only vector segments crossing the ROI, in visible-page axes."""
+    """ROI ile kesisen, eksene ±5° icinde duz cizgi parcalari (gorunen sayfa uzayinda).
+    Dondurur: (x0, y0, x1, y1) -- yatayda x0<x1, dikeyde y0<y1."""
     matrix = page.rotation_matrix
     found = []
     for drawing in page.get_drawings():
@@ -43,67 +47,108 @@ def _visible_segments(page: pymupdf.Page, horizontal: bool, roi: pymupdf.Rect):
             if not item or item[0] != "l":
                 continue
             p1, p2 = item[1] * matrix, item[2] * matrix
-            dx, dy = abs(p2.x - p1.x), abs(p2.y - p1.y)
-            if horizontal and dy <= 1.6:
-                fixed = (p1.y + p2.y) / 2
-                start, end = min(p1.x, p2.x), max(p1.x, p2.x)
-                if roi.y0 <= fixed <= roi.y1 and end >= roi.x0 and start <= roi.x1:
-                    found.append((fixed, max(start, roi.x0), min(end, roi.x1)))
-            elif not horizontal and dx <= 1.6:
-                fixed = (p1.x + p2.x) / 2
-                start, end = min(p1.y, p2.y), max(p1.y, p2.y)
-                if roi.x0 <= fixed <= roi.x1 and end >= roi.y0 and start <= roi.y1:
-                    found.append((fixed, max(start, roi.y0), min(end, roi.y1)))
+            dx, dy = p2.x - p1.x, p2.y - p1.y
+            if horizontal:
+                if abs(dx) < 6.0 or abs(dy) > abs(dx) * _MAX_TILT + 1.0:
+                    continue
+                a, b = (p1, p2) if p1.x <= p2.x else (p2, p1)
+            else:
+                if abs(dy) < 6.0 or abs(dx) > abs(dy) * _MAX_TILT + 1.0:
+                    continue
+                a, b = (p1, p2) if p1.y <= p2.y else (p2, p1)
+            seg = (a.x, a.y, b.x, b.y)
+            xs, ys = (a.x, b.x), (a.y, b.y)
+            if max(xs) >= roi.x0 and min(xs) <= roi.x1 and max(ys) >= roi.y0 and min(ys) <= roi.y1:
+                found.append(seg)
     return found
 
 
-def _merge_segments(segments, tolerance=2.2, max_gap=24.0):
-    """Merge fragments only when they are collinear and spatially adjacent."""
-    clusters = []
-    for fixed, start, end in sorted(segments, key=lambda item: (item[0], item[1])):
-        match = next(
-            (row for row in reversed(clusters)
-             if abs(row[0] - fixed) <= tolerance
-             and start <= row[2] + max_gap
-             and end >= row[1] - max_gap),
-            None,
-        )
-        if match is None:
-            clusters.append([fixed, start, end, 1])
+def _line_at(line, t):
+    """Cizgi (a, b, c): yatay icin y = a + b*(x-c), dikey icin x = a + b*(y-c)."""
+    return line[0] + line[1] * (t - line[2])
+
+
+def _merge_segments(segments, horizontal: bool, roi: pymupdf.Rect, tolerance=2.2, max_gap=24.0):
+    """Kolineer ve komsu parcalari birlestirir; her kume icin (en kucuk kareler) dogru uydurur.
+    Dondurur: [(a, b, c, start, end)] -- a: merkez konumundaki sabit koordinat, b: egim."""
+    center = (roi.x0 + roi.x1) / 2 if horizontal else (roi.y0 + roi.y1) / 2
+    clusters = []  # her biri: {"pts": [(t, v), ...], "start", "end", "a", "b"}
+    items = sorted(segments, key=lambda sg: (sg[0] if horizontal else sg[1]))
+    for sg in items:
+        if horizontal:
+            pts = [(sg[0], sg[1]), (sg[2], sg[3])]
         else:
-            count = match[3]
-            match[0] = (match[0] * count + fixed) / (count + 1)
-            match[1] = min(match[1], start)
-            match[2] = max(match[2], end)
-            match[3] += 1
-    return [(row[0], row[1], row[2]) for row in clusters]
+            pts = [(sg[1], sg[0]), (sg[3], sg[2])]
+        (t0, v0), (t1, v1) = pts
+        slope = (v1 - v0) / (t1 - t0) if t1 != t0 else 0.0
+        mid_t, mid_v = (t0 + t1) / 2, (v0 + v1) / 2
+        length = abs(t1 - t0)
+        match = None
+        for cl in reversed(clusters):
+            pred = cl["a"] + cl["b"] * (mid_t - center)
+            if abs(pred - mid_v) > tolerance:
+                continue
+            if length >= 30.0 and len(cl["pts"]) >= 4 and abs(slope - cl["b"]) > 0.03:
+                continue
+            if t0 <= cl["end"] + max_gap and t1 >= cl["start"] - max_gap:
+                match = cl
+                break
+        if match is None:
+            clusters.append({"pts": list(pts), "start": min(t0, t1), "end": max(t0, t1),
+                             "a": mid_v - slope * (mid_t - center), "b": slope})
+        else:
+            match["pts"].extend(pts)
+            match["start"] = min(match["start"], t0, t1)
+            match["end"] = max(match["end"], t0, t1)
+            if len(match["pts"]) >= 4 and match["end"] - match["start"] >= 30.0:
+                ts = [p[0] - center for p in match["pts"]]
+                vs = [p[1] for p in match["pts"]]
+                n = len(ts)
+                mt, mv = sum(ts) / n, sum(vs) / n
+                den = sum((t - mt) ** 2 for t in ts)
+                b = sum((t - mt) * (v - mv) for t, v in zip(ts, vs)) / den if den > 1e-9 else 0.0
+                if abs(b) <= _MAX_TILT:
+                    match["b"], match["a"] = b, mv - b * mt
+    return [(c["a"], c["b"], center, max(c["start"], (roi.x0 if horizontal else roi.y0)),
+             min(c["end"], (roi.x1 if horizontal else roi.y1))) for c in clusters]
 
 
 def _coordinate_labels(page: pymupdf.Page, roi: pymupdf.Rect):
-    """Decode coordinate labels only in/along the chart ROI."""
+    """Decode coordinate labels only in/along the chart ROI.
+
+    * Ayni satirda 2+ koordinat varsa ("37° 32.99' N - 044° 14.26' E") bu ARP/yukseklik kutusudur,
+      grid etiketi degildir -> atlanir.
+    * Eksen (LAT/LONG) burada KESINLESTIRILMEZ: bazi chartlarda harfler ters basilmis
+      (yatay paralele "37°34'00\"E", dikey meridyene "44°14'00'' N" yazilmis). Eksen, etiketin
+      baglandigi cizginin yonunden verilir (_match_grid_lines); `letter_axis` yalnizca ipucu.
+    """
     labels = []
     for line in _collect_text_lines(page, roi):
-        for match in _COORD_RE.finditer(line["text"]):
-            degrees = float(match.group(1))
-            minutes = float(match.group(2).replace(",", "."))
-            seconds = float((match.group(3) or "0").replace(",", "."))
-            value = degrees + minutes / 60.0 + seconds / 3600.0
-            hemisphere = match.group(4).upper()
-            if hemisphere in ("S", "W"):
-                value = -value
-            rect = line["rect"]
-            labels.append({
-                "text": match.group(0).strip(),
-                "axis": "LAT" if hemisphere in ("N", "S") else "LONG",
-                "hemisphere": hemisphere,
-                "value": value,
-                "x": (rect.x0 + rect.x1) / 2,
-                "y": (rect.y0 + rect.y1) / 2,
-            })
-    # Remove duplicate labels emitted by adjacent text spans.
+        matches = list(_COORD_RE.finditer(line["text"]))
+        if len(matches) != 1:
+            continue
+        match = matches[0]
+        degrees = float(match.group(1))
+        minutes = float(match.group(2).replace(",", "."))
+        seconds = float((match.group(3) or "0").replace(",", "."))
+        value = degrees + minutes / 60.0 + seconds / 3600.0
+        hemisphere = match.group(4).upper()
+        if hemisphere in ("S", "W"):
+            value = -value
+        rect = line["rect"]
+        labels.append({
+            "text": match.group(0).strip(),
+            "letter_axis": "LAT" if hemisphere in ("N", "S") else "LONG",
+            "hemisphere": hemisphere,
+            "value": value,
+            # yazi yonu: yatay yazi yatay cizgiye, dikey yazi dikey cizgiye baglanir (kesisim bolgesinde de)
+            "text_horizontal": abs(line["dir"][0]) >= abs(line["dir"][1]),
+            "x": (rect.x0 + rect.x1) / 2,
+            "y": (rect.y0 + rect.y1) / 2,
+        })
     unique = {}
     for label in labels:
-        key = (label["axis"], round(label["value"], 7), round(label["x"], 1), round(label["y"], 1))
+        key = (round(label["value"], 7), round(label["x"], 1), round(label["y"], 1))
         unique[key] = label
     return list(unique.values())
 
@@ -127,43 +172,63 @@ def _format_coordinate(value: float, axis: str, hemisphere_hint: str = "") -> st
     return f"{degrees:02d} {minutes:02d} {seconds:02d} {hemisphere}"
 
 
-def _match_grid_lines(segments, labels, axis, roi):
-    """Accept a vector line only when an axis-matching coordinate label anchors it."""
-    horizontal = axis == "LAT"
-    # Segment length is measured along the grid line; label offset is
-    # measured perpendicular to it. Keep these dimensions separate.
-    along_dimension = roi.width if horizontal else roi.height
-    cross_dimension = roi.height if horizontal else roi.width
-    min_length = along_dimension * 0.42
-    max_distance = max(22.0, cross_dimension * 0.035)
-    candidates = [
-        segment for segment in segments
-        if segment[2] - segment[1] >= min_length
-    ]
-    accepted = []
-    for label in (item for item in labels if item["axis"] == axis):
-        nearby = []
-        for segment in candidates:
-            fixed, start, end = segment
+def _match_grid_lines(h_lines, v_lines, labels, roi):
+    """Her etiketi en yakin UZUN cizgiye baglar; eksen cizgi yonunden gelir (yatay=LAT, dikey=LONG).
+    Harf (N/E) yalnizca esitlik durumunda ipucudur."""
+    min_h = roi.width * 0.42
+    min_v = roi.height * 0.42
+    max_dist_h = max(22.0, roi.height * 0.035)
+    max_dist_v = max(22.0, roi.width * 0.035)
+    long_h = [ln for ln in h_lines if ln[4] - ln[3] >= min_h]
+    long_v = [ln for ln in v_lines if ln[4] - ln[3] >= min_v]
+
+    per_line = {"LAT": {}, "LONG": {}}
+    for label in labels:
+        best = None
+        for axis, lines, maxd, horizontal in (("LAT", long_h, max_dist_h, True), ("LONG", long_v, max_dist_v, False)):
             along = label["x"] if horizontal else label["y"]
-            if start - 28.0 <= along <= end + 28.0:
-                distance = abs((label["y"] if horizontal else label["x"]) - fixed)
-                if distance <= max_distance:
-                    nearby.append((distance, segment))
-        if not nearby:
+            cross = label["y"] if horizontal else label["x"]
+            for ln in lines:
+                if not (ln[3] - 28.0 <= along <= ln[4] + 28.0):
+                    continue
+                dist = abs(cross - _line_at(ln, along))
+                if dist > maxd:
+                    continue
+                bias = 0.0 if label["letter_axis"] == axis else 0.5  # esitlikte harf ipucu
+                # Etiketin yazi yonu cizgiye paralel olmali. Ust/alt kenardaki boylam etiketi yatay bir
+                # enlem cizgisinin hemen ustunde durabilir (mesafe ~0) -> paralel olmayana buyuk ceza.
+                parallel = label["text_horizontal"] == horizontal
+                score = dist + bias + (0.0 if parallel else 15.0)
+                if best is None or score < best[0]:
+                    best = (score, dist, axis, ln)
+        if best is None:
             continue
-        distance, segment = min(nearby, key=lambda item: item[0])
-        existing = next(
-            (item for item in accepted if abs(item[0] - segment[0]) <= 2.5),
-            None,
-        )
-        record = (segment[0], segment[1], segment[2], label["text"], label["value"], label["hemisphere"])
-        if existing is None:
-            accepted.append(record)
-        elif distance < abs(existing[0] - (label["y"] if horizontal else label["x"])):
-            accepted[accepted.index(existing)] = record
-    accepted.sort(key=lambda item: item[0])
-    return accepted
+        _score, dist, axis, ln = best
+        key = (round(ln[0], 1), round(ln[1], 4))
+        old = per_line[axis].get(key)
+        if old is None or dist < old[0]:
+            per_line[axis][key] = (dist, ln, label)
+
+    result = {}
+    for axis in ("LAT", "LONG"):
+        rows = []
+        for _dist, ln, label in per_line[axis].values():
+            hemisphere = label["hemisphere"]
+            expected = ("N", "S") if axis == "LAT" else ("E", "W")
+            if hemisphere not in expected:  # harfi ters basilmis chart -> eksene uygun harf
+                hemisphere = expected[0] if label["value"] >= 0 else expected[1]
+            caption = (label["text"] if label["letter_axis"] == axis else _format_coordinate(label["value"], axis, hemisphere))
+            caption = caption.translate({0x2019: "'", 0x2032: "'", 0x201D: '"', 0x2033: '"'})  # Helvetica'da yok -> ASCII
+            rows.append((ln[0], ln[3], ln[4], caption, label["value"], hemisphere, ln[1], ln[2]))
+        rows.sort(key=lambda item: item[0])
+        # ayni degerli (cakisan) cizgileri ele
+        dedup = []
+        for r in rows:
+            if dedup and abs(dedup[-1][0] - r[0]) <= 2.5:
+                continue
+            dedup.append(r)
+        result[axis] = dedup
+    return result["LAT"], result["LONG"]
 
 
 def _median(values):
@@ -175,7 +240,8 @@ def _median(values):
 
 
 def _calculated_complement(candidates, width, height, roi, labels):
-    """Fill a single-line axis using the confirmed spacing of the other axis."""
+    """Fill a single-line axis using the confirmed spacing of the other axis.
+    Yalnizca SAYFAYA SIGAN cizgiler uretilir; sigmayanlar `calculation["outside"]` icinde raporlanir."""
     lat, lon = candidates["LAT"], candidates["LONG"]
     missing_axis = "LAT" if len(lat) == 1 and len(lon) >= 2 else (
         "LONG" if len(lon) == 1 and len(lat) >= 2 else None
@@ -197,50 +263,58 @@ def _calculated_complement(candidates, width, height, roi, labels):
     ]
     angular_step = _median(value_intervals)
     if not angular_step or angular_step <= 0:
-        # Standard chart graticule interval fallback: one minute.
-        angular_step = 1.0 / 60.0
+        angular_step = 1.0 / 60.0  # standard chart graticule interval fallback: one minute
 
-    lat_values = [item["value"] for item in labels if item["axis"] == "LAT"]
+    lat_values = [item[4] for item in lat]
     mean_lat = abs(sum(lat_values) / len(lat_values)) if lat_values else 0.0
     cosine = max(0.15, math.cos(math.radians(mean_lat)))
 
     # At equal angular intervals, longitude spacing contracts by cos(latitude).
     if missing_axis == "LAT":
-        spacing = pixel_step / cosine
-        anchor = lat[0]
-        fixed_min, fixed_max = 0.0, height
+        spacing, anchor, fixed_max = pixel_step / cosine, lat[0], height
     else:
-        spacing = pixel_step * cosine
-        anchor = lon[0]
-        fixed_min, fixed_max = 0.0, width
-
+        spacing, anchor, fixed_max = pixel_step * cosine, lon[0], width
     if spacing <= 0:
         return [], None
-    anchor_value = anchor[4]
-    hemisphere = anchor[5]
-    calculated = []
-    step_count = 1
-    while anchor[0] - step_count * spacing > fixed_min:
-        position = anchor[0] - step_count * spacing
-        value = (anchor_value + step_count * angular_step) if missing_axis == "LAT" else (anchor_value - step_count * angular_step)
-        calculated.append((position, 0.0, width if missing_axis == "LAT" else height,
-                           _format_coordinate(value, missing_axis, hemisphere), value, hemisphere))
-        step_count += 1
-    step_count = 1
-    while anchor[0] + step_count * spacing < fixed_max:
-        position = anchor[0] + step_count * spacing
-        value = (anchor_value - step_count * angular_step) if missing_axis == "LAT" else (anchor_value + step_count * angular_step)
-        calculated.append((position, 0.0, width if missing_axis == "LAT" else height,
-                           _format_coordinate(value, missing_axis, hemisphere), value, hemisphere))
-        step_count += 1
 
+    anchor_value, hemisphere, slope, center = anchor[4], anchor[5], anchor[6], anchor[7]
+    start, end = (0.0, width) if missing_axis == "LAT" else (0.0, height)
+    calculated, outside = [], []
+    for direction in (-1, 1):
+        step = 1
+        while step <= 6:  # en fazla +-6 aralik (sayfa disina cikinca dururuz)
+            position = anchor[0] + direction * step * spacing
+            # LAT: yukari (kucuk y) = kuzey (+); LONG: sola (kucuk x) = bati (-)
+            sign = -direction if missing_axis == "LAT" else direction
+            value = anchor_value + sign * step * angular_step
+            caption = _format_coordinate(value, missing_axis, hemisphere)
+            if 0.0 < position < fixed_max:
+                calculated.append((position, start, end, caption, value, hemisphere, slope, center))
+            else:
+                outside.append((round(position, 1), caption))
+                break
+            step += 1
+    step_kind = "full"
+    if not calculated:
+        # Tam aralikli hicbir cizgi sayfaya sigmiyor -> YARIM aralikli (ör. 39 01 00 -> 39 00 30 / 39 01 30)
+        # cizgiler uretilir; ileride tutarli georef icin ikinci bir referans cizgisi saglar.
+        step_kind = "half"
+        for direction in (-1, 1):
+            position = anchor[0] + direction * 0.5 * spacing
+            sign = -direction if missing_axis == "LAT" else direction
+            value = anchor_value + sign * 0.5 * angular_step
+            if 0.0 < position < fixed_max:
+                calculated.append((position, start, end, _format_coordinate(value, missing_axis, hemisphere),
+                                   value, hemisphere, slope, center))
     calculated.sort(key=lambda item: item[0])
     return calculated, {
+        "step": step_kind,
         "axis": missing_axis,
         "spacing_pt": spacing,
         "angular_step_deg": angular_step,
         "latitude_used": mean_lat,
         "derived_from": "LONG" if missing_axis == "LAT" else "LAT",
+        "outside": outside,
     }
 
 
@@ -249,15 +323,14 @@ def detect_page_grid_candidates(page: pymupdf.Page, roi: pymupdf.Rect):
     expanded = _expanded_roi(roi, page)
     labels = _coordinate_labels(page, expanded)
     horizontal = _merge_segments(
-        _visible_segments(page, True, roi),
+        _visible_segments(page, True, roi), True, roi,
         max_gap=max(18.0, roi.width * 0.07),
     )
     vertical = _merge_segments(
-        _visible_segments(page, False, roi),
+        _visible_segments(page, False, roi), False, roi,
         max_gap=max(18.0, roi.height * 0.07),
     )
-    lat = _match_grid_lines(horizontal, labels, "LAT", roi)
-    lon = _match_grid_lines(vertical, labels, "LONG", roi)
+    lat, lon = _match_grid_lines(horizontal, vertical, labels, roi)
     calculated, calculation = _calculated_complement(
         {"LAT": lat, "LONG": lon}, float(page.rect.width), float(page.rect.height), roi, labels
     )
@@ -292,27 +365,50 @@ def save_grid_diagnostic(source_pdf: Path, output_image: Path, roi_data: dict):
         def insert_text(point, text, **kwargs):
             page.insert_text(raw_point(*point), text, **kwargs)
 
+        def extend(item, axis):
+            """Cizgiyi sayfa kenarlarina kadar uzat (egim dahil)."""
+            fixed, _s, _e, _label, _v, _h, slope, center = item[:8]
+            if axis == "LAT":  # y = fixed + slope*(x-center)
+                return (0.0, fixed + slope * (0.0 - center)), (width, fixed + slope * (width - center))
+            return (fixed + slope * (0.0 - center), 0.0), (fixed + slope * (height - center), height)
+
+        def caption_at(item, axis):
+            p1, p2 = extend(item, axis)
+            return (5.0, max(10.0, p1[1] - 4.0)) if axis == "LAT" else (p1[0] + 3.0, 22.0)
+
+        def upright_text(point, text, color):
+            # Sayfa /Rotate'li ise metin gorunumde dik dursun
+            page.insert_text(raw_point(*point), text, fontsize=7, color=color,
+                             rotate=(page.rotation % 360), overlay=True)
+
         # Confirmed grid lines: red LAT, blue LONG. Each is extended to page edges.
         for axis, color in (("LAT", (1, 0, 0)), ("LONG", (0, 0.25, 1))):
-            for index, item in enumerate(candidates[axis], 1):
-                fixed, _start, _end, _label, value, hemisphere = item
-                caption = _format_coordinate(value, axis, hemisphere) if value is not None else _label
-                if axis == "LAT":
-                    draw_line((0, fixed), (width, fixed), color=color, width=1.35, overlay=True)
-                    insert_text((5, max(10, fixed - 4)), caption, fontsize=7, color=color, overlay=True)
-                else:
-                    draw_line((fixed, 0), (fixed, height), color=color, width=1.35, overlay=True)
-                    insert_text((fixed + 3, 12), caption, fontsize=7, color=color, overlay=True)
+            for item in candidates[axis]:
+                p1, p2 = extend(item, axis)
+                draw_line(p1, p2, color=color, width=1.35, overlay=True)
+                upright_text(caption_at(item, axis), item[3], color)
 
         # Calculated grid lines: green, with extrapolated DMS coordinate values.
+        green = (0.1, 0.65, 0.1)
         for item in candidates["CALCULATED"]:
-            fixed, _start, _end, caption, _value, _hemisphere = item
-            if candidates["calculation"]["axis"] == "LAT":
-                draw_line((0, fixed), (width, fixed), color=(0.1, 0.65, 0.1), width=1.5, overlay=True)
-                insert_text((5, max(10, fixed - 4)), caption, fontsize=7, color=(0.1, 0.65, 0.1), overlay=True)
-            else:
-                draw_line((fixed, 0), (fixed, height), color=(0.1, 0.65, 0.1), width=1.5, overlay=True)
-                insert_text((fixed + 3, 12), caption, fontsize=7, color=(0.1, 0.65, 0.1), overlay=True)
+            axis = candidates["calculation"]["axis"]
+            p1, p2 = extend(item, axis)
+            half = candidates["calculation"].get("step") == "half"
+            draw_line(p1, p2, color=green, width=1.5, overlay=True, dashes="[5 3] 0" if half else None)
+            upright_text(caption_at(item, axis), item[3], green)
+
+        calc = candidates["calculation"]
+        if calc is None:
+            note = f"GRID LAT={len(candidates['LAT'])} LONG={len(candidates['LONG'])} | CALC: not needed/not possible"
+        elif candidates["CALCULATED"]:
+            kind = "half-step " if calc.get("step") == "half" else ""
+            note = (f"GRID LAT={len(candidates['LAT'])} LONG={len(candidates['LONG'])} | "
+                    f"CALC {calc['axis']}: {len(candidates['CALCULATED'])} {kind}line(s)")
+        else:
+            out = ", ".join(f"{pos:+.0f}pt" for pos, _cap in calc["outside"])
+            note = (f"GRID LAT={len(candidates['LAT'])} LONG={len(candidates['LONG'])} | CALC {calc['axis']}: "
+                    f"none fits the page (next lines at {out})")
+        upright_text((6.0, 9.0), note, (0.55, 0.0, 0.55))
 
         output_image.parent.mkdir(parents=True, exist_ok=True)
         pix = page.get_pixmap(matrix=pymupdf.Matrix(2, 2), alpha=False)
@@ -323,6 +419,9 @@ def save_grid_diagnostic(source_pdf: Path, output_image: Path, roi_data: dict):
             "CALCULATED": len(candidates["CALCULATED"]),
             "labels": len(candidates["labels"]),
             "calculation": candidates["calculation"],
+            "lat_lines": [(round(i[0], 1), i[3]) for i in candidates["LAT"]],
+            "long_lines": [(round(i[0], 1), i[3]) for i in candidates["LONG"]],
+            "calculated_lines": [(round(i[0], 1), i[3]) for i in candidates["CALCULATED"]],
         }
     finally:
         doc.close()

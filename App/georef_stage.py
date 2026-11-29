@@ -78,7 +78,16 @@ def run_georef_stage(
         source = rotation_dir / filename
         record = records.get(filename, {})
         roi_data = record.get("roi")
-        if not source.is_file() or not roi_data:
+        if not source.is_file():
+            continue
+        if not roi_data:
+            destination = review_dir / filename
+            shutil.move(str(source), str(destination))
+            reason = "Stage 01 roi_manifest.json içinde chart ROI kaydı bulunamadı."
+            record["georef_status"] = "review_required"
+            record["grid"] = {"georeferencing": {"status": "review_required", "error": reason}}
+            records[filename] = record
+            results.append((filename, "review_required", record["grid"]["georeferencing"]))
             continue
 
         grid_summary = {}

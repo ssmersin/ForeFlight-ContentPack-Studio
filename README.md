@@ -25,7 +25,7 @@ The application:
 1. Reads the document type and effective date range from page 1.
 2. Analyzes chart pages and writes \`HEDEF/Initial/chart_manifest.csv\`.
 3. Exports every detected chart page as a separate, one-page PDF into the same \`HEDEF/Initial/\` folder.
-4. Replaces an existing export with the same generated filename when rerun.
+4. Replaces an existing export with the same generated filename when rerun.\n5. Processes aerodrome-diagram ROI, orientation, grid detection and GeoPDF generation in one source-page session.\n6. Uses the rotated page's actual dimensions and the detected LAT/LONG (including calculated complement lines) intersections to create and validate GeoPDF metadata. Pages without enough reliable grid intersections remain in the review state; they are not reported as georeferenced.
 
 Filenames are derived from the cover's effective-to date (for example, \`01 MAR 2027\` becomes \`MAR2027\`). The PDF page number in the manifest is the source document's 1-based page number.
 

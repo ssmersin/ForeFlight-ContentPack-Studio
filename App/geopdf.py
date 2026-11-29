@@ -93,16 +93,18 @@ def _fit_quality(points: list[dict[str, float]]) -> dict[str, float]:
 
 
 def _visible_to_lpts(page: pymupdf.Page, x: float, y: float) -> tuple[float, float]:
-    # Grid detection and the GeoPDF viewport use the same visible orientation.
-    # Do not derotate these points a second time: that caused an extra quarter-turn
-    # when ForeFlight displayed GeoPDFs made from rotated charts.
-    width = float(page.rect.width)
-    height = float(page.rect.height)
+    # Grid coordinates are measured in visible (rotation-aware) page space.
+    # GeoPDF LPTS must address the underlying unrotated PDF user space.
+    # Convert once with the derotation matrix and normalize against the MediaBox.
+    media = page.mediabox
+    width = float(media.width)
+    height = float(media.height)
     if width <= 0 or height <= 0:
-        raise ValueError("PDF görünür sayfa ölçüleri geçersiz.")
+        raise ValueError("PDF kaynak sayfa ölçüleri geçersiz.")
+    raw = pymupdf.Point(x, y) * page.derotation_matrix
     return (
-        min(1.0, max(0.0, x / width)),
-        min(1.0, max(0.0, 1.0 - y / height)),
+        min(1.0, max(0.0, (float(raw.x) - float(media.x0)) / width)),
+        min(1.0, max(0.0, 1.0 - (float(raw.y) - float(media.y0)) / height)),
     )
 
 
@@ -131,24 +133,26 @@ def write_geopdf(pdf_path: Path, page_geometry: dict[str, float],
         if len(check) != 1:
             raise ValueError("GeoPDF üretimi yalnızca tek sayfalı chart PDF'lerini destekler.")
         page = check[0]
-        actual_width = float(page.rect.width)
-        actual_height = float(page.rect.height)
+        visible_width = float(page.rect.width)
+        visible_height = float(page.rect.height)
         expected_width = float(page_geometry["width"])
         expected_height = float(page_geometry["height"])
-        if abs(actual_width - expected_width) > 0.5 or abs(actual_height - expected_height) > 0.5:
+        if abs(visible_width - expected_width) > 0.5 or abs(visible_height - expected_height) > 0.5:
             raise ValueError(
-                "Rotasyon sonrası sayfa geometrisi değişmiş: "
+                "Rotasyon sonrası görünür sayfa geometrisi değişmiş: "
                 f"beklenen {expected_width:.2f}×{expected_height:.2f}, "
-                f"PDF {actual_width:.2f}×{actual_height:.2f}"
+                f"PDF {visible_width:.2f}×{visible_height:.2f}"
             )
+        media = page.mediabox
+        bbox = [float(media.x0), float(media.y0), float(media.x1), float(media.y1)]
         lpts: list[float] = []
         gpts: list[float] = []
         for point in points:
             lx, ly = _visible_to_lpts(page, point["x"], point["y"])
             lpts.extend((lx, ly))
             gpts.extend((point["lat"], point["lon"]))
-        # The viewport uses the same visible dimensions as the detected grid.
-        bbox = [0.0, 0.0, actual_width, actual_height]
+        # BBox belongs to unrotated PDF default user space (MediaBox).
+        # LPTS maps visible grid points back into this coordinate system.
     finally:
         check.close()
 
@@ -188,6 +192,8 @@ def write_geopdf(pdf_path: Path, page_geometry: dict[str, float],
         "gcs": f"EPSG:{int(datum_epsg)}",
         "page_width": expected_width,
         "page_height": expected_height,
+        "pdf_user_space_width": bbox[2] - bbox[0],
+        "pdf_user_space_height": bbox[3] - bbox[1],
         "viewport_bbox": bbox,
     }
 

@@ -46,7 +46,7 @@ def run_combined_roi_orientation_stage(
         return [], [], [], [], []
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    manifest_path = output_dir.parent / "roi_manifest.json";
+    manifest_path = output_dir.parent / "roi_manifest.json"
     records: dict[str, dict] = {}
     if manifest_path.is_file():
         records = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -147,7 +147,8 @@ def run_combined_roi_orientation_stage(
                 "residual_deg": orientation.residual_deg,
                 "text_lines_in_roi": orientation.text_lines,
                 "review_required": not bool(effective_rotation) and (
-                    "CONFLICT" in orientation.var_check.upper()
+                    # "LAT_CONFLICT ... -> VAR wins": VAR gostergesi okundu ve LAT'i ezdi; inceleme gerekmez
+                    ("CONFLICT" in orientation.var_check.upper() and "VAR WINS" not in orientation.var_check.upper())
                     or "NOT_FOUND" in orientation.var_check.upper()
                     or orientation.method == "none"
                 ),

@@ -344,7 +344,7 @@ def detect_page_grid_candidates(page: pymupdf.Page, roi: pymupdf.Rect):
     }
 
 
-def save_grid_diagnostic(source_pdf: Path, output_image: Path, roi_data: dict):
+def save_grid_diagnostic(source_pdf: Path, output_image: Path, roi_data: dict, annotate=None):
     doc = pymupdf.open(source_pdf)
     try:
         page = doc[0]
@@ -409,6 +409,9 @@ def save_grid_diagnostic(source_pdf: Path, output_image: Path, roi_data: dict):
             note = (f"GRID LAT={len(candidates['LAT'])} LONG={len(candidates['LONG'])} | CALC {calc['axis']}: "
                     f"none fits the page (next lines at {out})")
         upright_text((6.0, 9.0), note, (0.55, 0.0, 0.55))
+
+        if annotate is not None:  # ek isaretler (ör. GeoPDF'de ARP noktasi); gorunen sayfa uzayinda cagrilir
+            annotate(page, raw_point, draw_line, upright_text)
 
         output_image.parent.mkdir(parents=True, exist_ok=True)
         pix = page.get_pixmap(matrix=pymupdf.Matrix(2, 2), alpha=False)

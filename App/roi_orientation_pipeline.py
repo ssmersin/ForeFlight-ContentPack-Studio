@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 from dataclasses import asdict
 from pathlib import Path
@@ -117,6 +118,12 @@ def run_combined_roi_orientation_stage(
                 from planview_roi import PlanviewRoi
                 grid_roi = PlanviewRoi(**new_roi).to_rect()
                 grid_data = detect_page_grid_candidates(page, grid_roi)
+                # Datum must be explicit in the source chart; never assume WGS 84.
+                page_text = page.get_text("text")
+                grid_data["datum_epsg"] = (
+                    4326 if re.search(r"\\bWGS[\\s-]*84\\b|EPSG\\s*:?[\\s]*4326", page_text, re.I)
+                    else None
+                )
 
             if effective_rotation:
                 doc.save(str(dst_pdf), garbage=4, deflate=True)
@@ -174,7 +181,7 @@ def run_combined_roi_orientation_stage(
                 "calculated_lines": [(round(i[0], 2), i[3], i[4]) for i in grid_data["CALCULATED"]],
             }
             try:
-                georef = write_geopdf(dst_pdf, page_geometry, grid_data)
+                georef = write_geopdf(dst_pdf, page_geometry, grid_data, datum_epsg=grid_data.get("datum_epsg"))
                 grid_record["georeferencing"] = {"status": "success", **georef}
             except Exception as exc:
                 grid_record["georeferencing"] = {

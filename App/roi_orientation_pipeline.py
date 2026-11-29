@@ -121,7 +121,7 @@ def run_combined_roi_orientation_stage(
                 # Datum must be explicit in the source chart; never assume WGS 84.
                 page_text = page.get_text("text")
                 grid_data["datum_epsg"] = (
-                    4326 if re.search(r"\\bWGS[\\s-]*84\\b|EPSG\\s*:?[\\s]*4326", page_text, re.I)
+                    4326 if re.search(r"\bWGS[\s-]*84\b|EPSG\s*:?\s*4326", page_text, re.I)
                     else None
                 )
 

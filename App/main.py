@@ -93,13 +93,12 @@ def main() -> int:
         review_dir=hedef_root / "02-Georef-Kontrol",
         diagnostic_dir=hedef_root / "02-GeoPDF-Diagnostic",
         charts=charts,
-        diagnostics=args.diagnostic,
+        diagnostics=True,
     )
     georef_ok = sum(1 for _, status, _ in georef_results if status == "success")
     print(f"02-GeoREF: {georef_ok}")
     print(f"02-Georef-Kontrol: {len(georef_results) - georef_ok}")
-    if args.diagnostic:
-        print(f"02-GeoPDF-Diagnostic: {len(list((hedef_root / '02-GeoPDF-Diagnostic').glob('*_grid-diagnostic.png')))}")
+    print(f"02-GeoPDF-Diagnostic: {len(list((hedef_root / '02-GeoPDF-Diagnostic').glob('*_grid-diagnostic.png')))}")
     for name, status, details in georef_results:
         print(f"  {status.upper()} {name}: {details.get('error', details.get('control_points', ''))}")
 

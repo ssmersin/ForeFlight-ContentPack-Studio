@@ -53,11 +53,14 @@ class GeoPdfGenerationTests(unittest.TestCase):
             page = reader.pages[0]
             self.assertIn("/VP", page)
             viewport = page["/VP"][0].get_object()
-            self.assertEqual([float(v) for v in viewport["/BBox"]], [0.0, 0.0, 300.0, 400.0])
+            self.assertEqual([float(v) for v in viewport["/BBox"]], [0.0, 0.0, 400.0, 300.0])
             measure = viewport["/Measure"].get_object()
             self.assertEqual(measure["/GCS"].get_object()["/EPSG"], 4326)
             self.assertEqual(len(measure["/LPTS"]), 8)
             self.assertEqual(len(measure["/GPTS"]), 8)
+            # Visible (80,100) must map to unrotated PDF user space (100,220).
+            self.assertAlmostEqual(float(measure["/LPTS"][0]), 100.0 / 400.0, places=6)
+            self.assertAlmostEqual(float(measure["/LPTS"][1]), 1.0 - 220.0 / 300.0, places=6)
 
     def test_rejects_insufficient_grid_intersections(self):
         with tempfile.TemporaryDirectory() as temp:

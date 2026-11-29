@@ -102,11 +102,11 @@ def run_georef_stage(
                     "long_lines": [(round(x[0], 2), x[3], x[4]) for x in grid["LONG"]],
                     "calculated_lines": [(round(x[0], 2), x[3], x[4]) for x in grid["CALCULATED"]],
                 }
-                if diagnostics:
-                    _diagnostic_image(page, grid, diagnostic_dir / f"{Path(filename).stem}_grid-diagnostic.png")
                 # Keep the Stage 01 PDF open. GeoPDF metadata is built from an in-memory
                 # copy of that exact page; the source page is not reopened or rotated.
                 temp_pdf.write_bytes(doc.tobytes(garbage=4, deflate=True))
+                if diagnostics:
+                    _diagnostic_image(page, grid, diagnostic_dir / f"{Path(filename).stem}_grid-diagnostic.png")
                 georef = write_geopdf(
                     temp_pdf,
                     {"width": float(page.rect.width), "height": float(page.rect.height)},
@@ -120,14 +120,13 @@ def run_georef_stage(
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
             grid_summary["georeferencing"] = {"status": "review_required", "error": error}
-        finally:
-            temp_pdf.unlink(missing_ok=True)
-
         destination_dir = success_dir if status == "success" else review_dir
         destination = destination_dir / filename
-        if status == "success":
-            shutil.move(str(temp_pdf), str(destination)) if temp_pdf.exists() else shutil.move(str(source), str(destination))
+        if status == "success" and temp_pdf.exists():
+            shutil.move(str(temp_pdf), str(destination))
+            source.unlink(missing_ok=True)
         else:
+            temp_pdf.unlink(missing_ok=True)
             shutil.move(str(source), str(destination))
         record["grid"] = grid_summary
         record["georef_status"] = status

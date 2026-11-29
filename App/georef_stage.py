@@ -67,7 +67,7 @@ def run_georef_stage(
     success_dir.mkdir(parents=True, exist_ok=True)
     review_dir.mkdir(parents=True, exist_ok=True)
     diagnostic_dir.mkdir(parents=True, exist_ok=True)
-    manifest_path = rotation_dir / "roi_manifest.json"
+    manifest_path = rotation_dir.parent / "roi_manifest.json"
     records = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
     results = []
 

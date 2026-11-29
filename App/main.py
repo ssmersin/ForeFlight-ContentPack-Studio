@@ -9,6 +9,7 @@ from cover_metadata import read_cover_metadata
 from flip_parser import inspect_pdf
 from pdf_splitter import split_chart_pages
 from roi_orientation_pipeline import run_combined_roi_orientation_stage
+from georef_stage import run_georef_stage
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -64,7 +65,6 @@ def main() -> int:
             turn_diag_exports,
             skipped_first,
             rotated_items,
-            geopdf_results,
         ) = run_combined_roi_orientation_stage(
             initial_dir=initial_dir,
             output_dir=first_dir,
@@ -87,17 +87,35 @@ def main() -> int:
         print(f"00-INITIAL REMAINED (no closed frame): {name}")
     if args.diagnostic:
         print(f"01-Rotation-Diag: {len(diag_exports)}")
-    if geopdf_results:
-        success = sum(1 for _, result in geopdf_results if result.get("status") == "success")
-        print(f"02-Grid + GeoPDF: {success}/{len(geopdf_results)} successful")
-        for name, result in geopdf_results:
-            if result.get("status") == "success":
-                print(
-                    f"  GEOPDF {name}: points={result['control_points']}, "
-                    f"RMS≈{result['rms_meters_approx']:.1f} m"
-                )
-            else:
-                print(f"  REVIEW {name}: {result.get('error', 'unknown error')}")
+    grid_diagnostics = []
+    if args.diagnostic:
+        grid_diagnostics = run_aerodrome_grid_diagnostics(
+            input_dir=first_dir,
+            output_dir=hedef_root / "02-GeoPDF-Diagnostic",
+            charts=charts,
+        )
+        print(f"02-GeoPDF-Diagnostic: {len(grid_diagnostics)}")
+        for name, counts in grid_diagnostics:
+            print(
+                f"  GRID {name}: LAT={counts['LAT']}, LONG={counts['LONG']}, "
+                f"CALCULATED={counts['CALCULATED']}, COORD-LABELS={counts['labels']}"
+            )
+
+    georef_results = run_georef_stage(
+        rotation_dir=first_dir,
+        success_dir=hedef_root / "02-GeoREF",
+        review_dir=hedef_root / "02-Georef-Kontrol",
+        diagnostic_dir=hedef_root / "02-GeoPDF-Diagnostic",
+        charts=charts,
+        diagnostics=args.diagnostic,
+    )
+    georef_ok = sum(1 for _, status, _ in georef_results if status == "success")
+    print(f"02-GeoREF: {georef_ok}")
+    print(f"02-Georef-Kontrol: {len(georef_results) - georef_ok}")
+    if args.diagnostic:
+        print(f"02-GeoPDF-Diagnostic: {len(list((hedef_root / '02-GeoPDF-Diagnostic').glob('*_grid-diagnostic.png')))}")
+    for name, status, details in georef_results:
+        print(f"  {status.upper()} {name}: {details.get('error', details.get('control_points', ''))}")
 
     print(f"Orientation rotated: {len(rotated_items)}")
     for fname, rot_deg, method in rotated_items:

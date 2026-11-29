@@ -46,7 +46,7 @@ def run_combined_roi_orientation_stage(
         return [], [], [], [], []
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    manifest_path = output_dir / "roi_manifest.json"
+    manifest_path = output_dir.parent / "roi_manifest.json";
     records: dict[str, dict] = {}
     if manifest_path.is_file():
         records = json.loads(manifest_path.read_text(encoding="utf-8"))

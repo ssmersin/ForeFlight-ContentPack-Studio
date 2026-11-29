@@ -22,7 +22,7 @@ def _line_value(line: tuple, axis: str, along: float) -> float:
     return float(line[0]) + float(line[6]) * (along - float(line[7]))
 
 
-def _intersections(grid: dict[str, Any]) -> list[dict[str, float]]:
+def _intersections(grid: dict[str, Any], page_width: float, page_height: float) -> list[dict[str, float]]:
     lat_lines = list(grid.get("LAT", ())) + list(grid.get("CALCULATED", ()) if
                     (grid.get("calculation") or {}).get("axis") == "LAT" else ())
     lon_lines = list(grid.get("LONG", ())) + list(grid.get("CALCULATED", ()) if
@@ -48,9 +48,10 @@ def _intersections(grid: dict[str, Any]) -> list[dict[str, float]]:
                 + lon_slope * (float(lat[0]) - lat_slope * lat_center - lon_center)
             ) / denominator
             y = float(lat[0]) + lat_slope * (x - lat_center)
-            if not (float(lat[1]) - 2 <= x <= float(lat[2]) + 2):
-                continue
-            if not (float(lon[1]) - 2 <= y <= float(lon[2]) + 2):
+            # Use every crossing of the confirmed grid axes that lies on the page.
+            # Their stored start/end values describe detected source segments, not
+            # the full axes drawn in the diagnostic overlay.
+            if not (0.0 <= x <= page_width and 0.0 <= y <= page_height):
                 continue
             point = {
                 "x": x,
@@ -92,15 +93,16 @@ def _fit_quality(points: list[dict[str, float]]) -> dict[str, float]:
 
 
 def _visible_to_lpts(page: pymupdf.Page, x: float, y: float) -> tuple[float, float]:
-    # Grid detection works in visible-page coordinates (origin top-left).
-    # GeoPDF LPTS is normalized in unrotated PDF page coordinates (origin bottom-left).
-    raw = pymupdf.Point(x, y) * page.derotation_matrix
-    media = page.mediabox
-    if media.width <= 0 or media.height <= 0:
-        raise ValueError("PDF sayfa MediaBox ölçüleri geçersiz.")
+    # Grid detection and the GeoPDF viewport use the same visible orientation.
+    # Do not derotate these points a second time: that caused an extra quarter-turn
+    # when ForeFlight displayed GeoPDFs made from rotated charts.
+    width = float(page.rect.width)
+    height = float(page.rect.height)
+    if width <= 0 or height <= 0:
+        raise ValueError("PDF görünür sayfa ölçüleri geçersiz.")
     return (
-        min(1.0, max(0.0, (raw.x - media.x0) / media.width)),
-        min(1.0, max(0.0, (media.y1 - raw.y) / media.height)),
+        min(1.0, max(0.0, x / width)),
+        min(1.0, max(0.0, 1.0 - y / height)),
     )
 
 
@@ -116,7 +118,7 @@ def write_geopdf(pdf_path: Path, page_geometry: dict[str, float],
         raise ValueError("Kaynak chart datum bilgisi doğrulanamadı; GeoPDF üretimi durduruldu.")
     if int(datum_epsg) != 4326:
         raise ValueError(f"Şimdilik yalnızca doğrulanmış WGS 84 / EPSG:4326 destekleniyor; gelen: {datum_epsg}")
-    points = _intersections(grid)
+    points = _intersections(grid, float(page_geometry["width"]), float(page_geometry["height"]))
     quality = _fit_quality(points)
     if quality["rms_meters_approx"] > max_rms_meters:
         raise ValueError(
@@ -145,8 +147,8 @@ def write_geopdf(pdf_path: Path, page_geometry: dict[str, float],
             lx, ly = _visible_to_lpts(page, point["x"], point["y"])
             lpts.extend((lx, ly))
             gpts.extend((point["lat"], point["lon"]))
-        media = page.mediabox
-        bbox = [float(media.x0), float(media.y0), float(media.x1), float(media.y1)]
+        # The viewport uses the same visible dimensions as the detected grid.
+        bbox = [0.0, 0.0, actual_width, actual_height]
     finally:
         check.close()
 

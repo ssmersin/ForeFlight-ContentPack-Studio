@@ -29,7 +29,7 @@ class GeoRefStageTests(unittest.TestCase):
                 doc.new_page(width=400, height=300)
                 doc.save(rotation / name)
                 doc.close()
-            (rotation / "roi_manifest.json").write_text(json.dumps({
+            (root / "roi_manifest.json").write_text(json.dumps({
                 name: {"roi": {"x0": 10, "y0": 10, "x1": 390, "y1": 290}}
                 for name in ("GOOD.pdf", "BAD.pdf")
             }), encoding="utf-8")
@@ -68,6 +68,8 @@ class GeoRefStageTests(unittest.TestCase):
             self.assertFalse((rotation / "GOOD.pdf").exists())
             self.assertFalse((rotation / "BAD.pdf").exists())
             self.assertEqual([item[1] for item in results], ["success", "review_required"])
+            self.assertTrue((root / "georef_manifest.json").is_file())
+            self.assertFalse((diagnostic / "georef_manifest.json").exists())
 
 
 if __name__ == "__main__":

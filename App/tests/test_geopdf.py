@@ -43,6 +43,7 @@ class GeoPdfGenerationTests(unittest.TestCase):
                 path,
                 {"width": 300.0, "height": 400.0},
                 self._grid(),
+                datum_epsg=4326,
             )
             self.assertEqual(result["page_width"], 300.0)
             self.assertEqual(result["page_height"], 400.0)
@@ -66,7 +67,7 @@ class GeoPdfGenerationTests(unittest.TestCase):
             grid = self._grid()
             grid["LAT"] = grid["LAT"][:1]
             with self.assertRaisesRegex(ValueError, "en az 4 grid kesişimi"):
-                write_geopdf(path, {"width": 400.0, "height": 300.0}, grid)
+                write_geopdf(path, {"width": 400.0, "height": 300.0}, grid, datum_epsg=4326)
 
 
 if __name__ == "__main__":

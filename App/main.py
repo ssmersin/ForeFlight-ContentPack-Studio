@@ -87,20 +87,6 @@ def main() -> int:
         print(f"00-INITIAL REMAINED (no closed frame): {name}")
     if args.diagnostic:
         print(f"01-Rotation-Diag: {len(diag_exports)}")
-    grid_diagnostics = []
-    if args.diagnostic:
-        grid_diagnostics = run_aerodrome_grid_diagnostics(
-            input_dir=first_dir,
-            output_dir=hedef_root / "02-GeoPDF-Diagnostic",
-            charts=charts,
-        )
-        print(f"02-GeoPDF-Diagnostic: {len(grid_diagnostics)}")
-        for name, counts in grid_diagnostics:
-            print(
-                f"  GRID {name}: LAT={counts['LAT']}, LONG={counts['LONG']}, "
-                f"CALCULATED={counts['CALCULATED']}, COORD-LABELS={counts['labels']}"
-            )
-
     georef_results = run_georef_stage(
         rotation_dir=first_dir,
         success_dir=hedef_root / "02-GeoREF",

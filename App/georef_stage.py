@@ -116,9 +116,13 @@ def run_georef_stage(
                 temp_pdf.write_bytes(doc.tobytes(garbage=4, deflate=True))
                 if diagnostics:
                     _diagnostic_image(page, grid, diagnostic_dir / f"{Path(filename).stem}_grid-diagnostic.png")
+                source_width = float(page.mediabox.width)
+                source_height = float(page.mediabox.height)
+                if int(page.rotation) % 180:
+                    source_width, source_height = source_height, source_width
                 georef = write_geopdf(
                     temp_pdf,
-                    {"width": float(page.rect.width), "height": float(page.rect.height)},
+                    {"width": source_width, "height": source_height},
                     grid,
                     datum_epsg=datum,
                 )

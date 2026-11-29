@@ -92,7 +92,7 @@ def run_georef_stage(
                 roi = pymupdf.Rect(roi_data["x0"], roi_data["y0"], roi_data["x1"], roi_data["y1"])
                 grid = detect_page_grid_candidates(page, roi)
                 text = " ".join(line["text"] for line in _collect_text_lines(page, page.rect))
-                datum = 4326 if re.search(r"\\bWGS[\\s-]*84\\b|EPSG\\s*:?\\s*4326", text, re.I) else None
+                datum = 4326 if re.search(r"\bWGS[\s-]*84\b|EPSG\s*:?\s*4326", text, re.I) else None
                 grid["datum_epsg"] = datum
                 grid_summary = {
                     "LAT": len(grid["LAT"]), "LONG": len(grid["LONG"]),

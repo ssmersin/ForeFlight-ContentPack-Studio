@@ -47,7 +47,7 @@ class CombinedRoiOrientationPipelineTests(unittest.TestCase):
                 patch.object(roi_orientation_pipeline, "detect_planview_roi", return_value=roi),
                 patch.object(roi_orientation_pipeline, "detect_page_orientation", return_value=orientation),
             ):
-                moved, roi_diags, turn_diags, skipped, rotated = (
+                moved, roi_diags, turn_diags, skipped, rotated, geopdf_results = (
                     roi_orientation_pipeline.run_combined_roi_orientation_stage(
                         initial_dir=initial_dir,
                         output_dir=output_dir,
@@ -59,6 +59,7 @@ class CombinedRoiOrientationPipelineTests(unittest.TestCase):
             self.assertEqual(len(moved), 1)
             self.assertEqual(skipped, [])
             self.assertEqual(len(rotated), 1)
+            self.assertEqual(len(geopdf_results), 1)
             self.assertFalse(source_pdf.exists())
             self.assertTrue((output_dir / "TEST.pdf").is_file())
 

@@ -64,6 +64,7 @@ def main() -> int:
             turn_diag_exports,
             skipped_first,
             rotated_items,
+            geopdf_results,
         ) = run_combined_roi_orientation_stage(
             initial_dir=initial_dir,
             output_dir=first_dir,

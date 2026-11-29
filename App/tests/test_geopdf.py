@@ -19,12 +19,12 @@ class GeoPdfGenerationTests(unittest.TestCase):
         # position, start, end, label, decimal_value, hemisphere, slope, center
         return {
             "LAT": [
-                (100.0, 0.0, 300.0, "40 00 00 N", 40.0, "N", 0.0, 150.0),
-                (300.0, 0.0, 300.0, "39 58 00 N", 39.9666666667, "N", 0.0, 150.0),
+                (100.0, 120.0, 280.0, "40 00 00 N", 40.0, "N", 0.0, 150.0),
+                (300.0, 120.0, 280.0, "39 58 00 N", 39.9666666667, "N", 0.0, 150.0),
             ],
             "LONG": [
-                (80.0, 0.0, 400.0, "029 00 00 E", 29.0, "E", 0.0, 200.0),
-                (220.0, 0.0, 400.0, "029 02 00 E", 29.0333333333, "E", 0.0, 200.0),
+                (80.0, 150.0, 350.0, "029 00 00 E", 29.0, "E", 0.0, 200.0),
+                (220.0, 150.0, 350.0, "029 02 00 E", 29.0333333333, "E", 0.0, 200.0),
             ],
             "CALCULATED": [],
             "calculation": None,
@@ -52,7 +52,9 @@ class GeoPdfGenerationTests(unittest.TestCase):
             reader = PdfReader(str(path))
             page = reader.pages[0]
             self.assertIn("/VP", page)
-            measure = page["/VP"][0].get_object()["/Measure"].get_object()
+            viewport = page["/VP"][0].get_object()
+            self.assertEqual([float(v) for v in viewport["/BBox"]], [0.0, 0.0, 300.0, 400.0])
+            measure = viewport["/Measure"].get_object()
             self.assertEqual(measure["/GCS"].get_object()["/EPSG"], 4326)
             self.assertEqual(len(measure["/LPTS"]), 8)
             self.assertEqual(len(measure["/GPTS"]), 8)

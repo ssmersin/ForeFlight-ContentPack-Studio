@@ -105,8 +105,17 @@ def _visible_to_lpts(page: pymupdf.Page, x: float, y: float) -> tuple[float, flo
 
 
 def write_geopdf(pdf_path: Path, page_geometry: dict[str, float],
-                 grid: dict[str, Any], max_rms_meters: float = 250.0) -> dict[str, Any]:
-    """Attach an ISO 32000 GeoPDF viewport using the page's detected grid intersections."""
+                 grid: dict[str, Any], datum_epsg: int | None = None,
+                 max_rms_meters: float = 250.0) -> dict[str, Any]:
+    """Attach an ISO 32000 GeoPDF viewport using detected grid intersections.
+
+    Datum is never guessed: the caller must supply a datum/EPSG verified from the chart.
+    This initial writer supports geographic WGS 84 (EPSG:4326) only.
+    """
+    if datum_epsg is None:
+        raise ValueError("Kaynak chart datum bilgisi doğrulanamadı; GeoPDF üretimi durduruldu.")
+    if int(datum_epsg) != 4326:
+        raise ValueError(f"Şimdilik yalnızca doğrulanmış WGS 84 / EPSG:4326 destekleniyor; gelen: {datum_epsg}")
     points = _intersections(grid)
     quality = _fit_quality(points)
     if quality["rms_meters_approx"] > max_rms_meters:
@@ -153,7 +162,7 @@ def write_geopdf(pdf_path: Path, page_geometry: dict[str, float],
         NameObject("/GPTS"): ArrayObject([FloatObject(v) for v in gpts]),
         NameObject("/GCS"): DictionaryObject({
             NameObject("/Type"): NameObject("/GEOGCS"),
-            NameObject("/EPSG"): NumberObject(4326),
+            NameObject("/EPSG"): NumberObject(int(datum_epsg)),
         }),
     })
     viewport = DictionaryObject({
@@ -171,17 +180,17 @@ def write_geopdf(pdf_path: Path, page_geometry: dict[str, float],
         temporary.unlink(missing_ok=True)
         reader.stream.close()
 
-    validate_geopdf(pdf_path, len(points))
+    validate_geopdf(pdf_path, len(points), int(datum_epsg))
     return {
         **quality,
-        "gcs": "EPSG:4326",
+        "gcs": f"EPSG:{int(datum_epsg)}",
         "page_width": expected_width,
         "page_height": expected_height,
         "viewport_bbox": bbox,
     }
 
 
-def validate_geopdf(pdf_path: Path, expected_points: int) -> None:
+def validate_geopdf(pdf_path: Path, expected_points: int, expected_epsg: int = 4326) -> None:
     reader = PdfReader(str(pdf_path), strict=False)
     try:
         page = reader.pages[0]
@@ -193,7 +202,7 @@ def validate_geopdf(pdf_path: Path, expected_points: int) -> None:
         gpts = measure["/GPTS"]
         if len(lpts) != len(gpts) or len(lpts) != expected_points * 2:
             raise ValueError("GeoPDF doğrulaması başarısız: LPTS/GPTS eşleşmesi geçersiz.")
-        if measure["/GCS"].get_object()["/EPSG"] != 4326:
+        if measure["/GCS"].get_object()["/EPSG"] != expected_epsg:
             raise ValueError("GeoPDF doğrulaması başarısız: GCS beklenen EPSG:4326 değil.")
     finally:
         reader.stream.close()

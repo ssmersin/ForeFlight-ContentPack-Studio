@@ -143,7 +143,7 @@ def run_georef_stage(
         results.append((filename, status, grid_summary.get("georeferencing", {})))
 
     if records:
-        (diagnostic_dir / "georef_manifest.json").write_text(
+        (success_dir.parent / "georef_manifest.json").write_text(
             json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8"
         )
     return results

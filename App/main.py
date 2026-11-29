@@ -111,7 +111,7 @@ def main() -> int:
     print(f"Initial folder: {initial_dir}")
     print(f"Stage 01 (Rotation) folder: {first_dir}")
     print(f"Chart manifest: {manifest.resolve()}")
-    print(f"ROI manifest  : {(first_dir / 'roi_manifest.json').resolve()}")
+    print(f"ROI manifest  : {(hedef_root / 'roi_manifest.json').resolve()}")
     for page_number, reason in unresolved:
         print(f"REVIEW page {page_number}: {reason}")
     return 0 if not unresolved else 3

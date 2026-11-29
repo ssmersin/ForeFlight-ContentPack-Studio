@@ -21,6 +21,7 @@ from planview_roi import (
 from orientation_turn import (
     _save_turn_diagnostic,
     _transform_roi_after_cw_rotation,
+    _collect_text_lines,
     detect_page_orientation,
 )
 
@@ -119,7 +120,7 @@ def run_combined_roi_orientation_stage(
                 grid_roi = PlanviewRoi(**new_roi).to_rect()
                 grid_data = detect_page_grid_candidates(page, grid_roi)
                 # Datum must be explicit in the source chart; never assume WGS 84.
-                page_text = page.get_text("text")
+                page_text = " ".join(line["text"] for line in _collect_text_lines(page, page.rect))
                 grid_data["datum_epsg"] = (
                     4326 if re.search(r"\bWGS[\s-]*84\b|EPSG\s*:?\s*4326", page_text, re.I)
                     else None

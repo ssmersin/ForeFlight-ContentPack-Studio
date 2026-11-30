@@ -344,7 +344,7 @@ def detect_page_grid_candidates(page: pymupdf.Page, roi: pymupdf.Rect):
     }
 
 
-def save_grid_diagnostic(source_pdf: Path, output_image: Path, roi_data: dict, annotate=None):
+def save_grid_diagnostic(source_pdf: Path, output_image: Path, roi_data: dict, annotate=None, detector=None):
     doc = pymupdf.open(source_pdf)
     try:
         page = doc[0]
@@ -352,7 +352,7 @@ def save_grid_diagnostic(source_pdf: Path, output_image: Path, roi_data: dict, a
             float(roi_data["x0"]), float(roi_data["y0"]),
             float(roi_data["x1"]), float(roi_data["y1"]),
         )
-        candidates = detect_page_grid_candidates(page, roi)
+        candidates = (detector or detect_page_grid_candidates)(page, roi)
         width, height = float(page.rect.width), float(page.rect.height)
         derotation = page.derotation_matrix
 

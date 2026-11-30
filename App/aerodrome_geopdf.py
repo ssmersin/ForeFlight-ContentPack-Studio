@@ -4,6 +4,7 @@ import csv
 import json
 import math
 import re
+import shutil
 from pathlib import Path
 from typing import Iterable
 
@@ -12,6 +13,7 @@ import pymupdf
 
 # Grid tespiti / hesaplanan (calculated) cizgiler ayni modulden gelir.
 from aerodrome_grid_diagnostic import detect_page_grid_candidates, save_grid_diagnostic
+from tick_grid import detect_tick_grid_candidates
 from orientation_turn import _collect_text_lines
 
 # ---------------------------------------------------------------------------
@@ -35,6 +37,7 @@ WGS84_WKT = (
 )
 
 _M_PER_DEG_LAT = 111_132.92
+MAX_RMS_PT = 3.0  # afin uydurma artigi bundan buyukse sayfa kontrol klasorune gider
 
 
 class GeoreferenceError(RuntimeError):
@@ -92,9 +95,11 @@ def fit_affine(points):
     # olcek: bir sayfa noktasi kac metre
     m_per_pt_x = math.hypot(lon_coef[0] * _M_PER_DEG_LAT * cos_lat, lat_coef[0] * _M_PER_DEG_LAT)
     m_per_pt_y = math.hypot(lon_coef[1] * _M_PER_DEG_LAT * cos_lat, lat_coef[1] * _M_PER_DEG_LAT)
+    mean_scale = (m_per_pt_x + m_per_pt_y) / 2.0
     return {
         "lon_coef": lon_coef, "lat_coef": lat_coef,
         "rms_m": float(np.sqrt(np.mean(err_m ** 2))), "max_m": float(err_m.max()),
+        "rms_pt": float(np.sqrt(np.mean(err_m ** 2))) / mean_scale, "max_pt": float(err_m.max()) / mean_scale,
         "n_points": len(points), "m_per_pt_x": m_per_pt_x, "m_per_pt_y": m_per_pt_y,
     }
 
@@ -217,42 +222,84 @@ def write_geopdf(src_pdf: Path, dst_pdf: Path, fit: dict) -> dict:
 
 # ------------------------------------------------------------------ tek sayfa
 def georeference_aerodrome_page(source_pdf: Path, roi_data: dict, output_pdf: Path,
-                                diagnostic_path: Path | None = None) -> dict:
+                                diagnostic_path: Path | None = None, method: str = "lines") -> dict:
+    """method: "lines" (aerodrome: cizili grid) | "ticks" (Approach / Radar Minimum Altitudes: kenar tick'leri).
+    Hata durumunda da (mumkunse) teshis gorseli yazilir; sonra GeoreferenceError firlatilir."""
+    detector = detect_page_grid_candidates if method == "lines" else detect_tick_grid_candidates
     doc = pymupdf.open(source_pdf)
+    fit = arp = None
+    failure: Exception | None = None
+    report: dict = {"method": method}
     try:
         page = doc[0]
         roi = pymupdf.Rect(float(roi_data["x0"]), float(roi_data["y0"]),
                            float(roi_data["x1"]), float(roi_data["y1"]))
-        candidates = detect_page_grid_candidates(page, roi)
+        candidates = detector(page, roi)
         points, n_lat, n_lon = collect_control_points(candidates)
         calc = candidates.get("calculation") or {}
-        report = {
+        report.update({
             "lat_lines": n_lat, "long_lines": n_lon,
             "calculated": len(candidates["CALCULATED"]), "calc_step": calc.get("step", ""),
             "control_points": len(points),
-        }
-        fit = fit_affine(points)
-        arp = arp_check(page, fit, roi)
+        })
+        try:
+            fit = fit_affine(points)
+            if fit["rms_pt"] > MAX_RMS_PT:
+                raise GeoreferenceError(
+                    f"uydurma artigi yuksek: RMS {fit['rms_pt']:.1f} pt ({fit['rms_m']:.0f} m) > {MAX_RMS_PT} pt")
+            if method == "lines":
+                arp = arp_check(page, fit, roi)
+        except GeoreferenceError as exc:
+            detail = f"LAT={n_lat} LONG={n_lon}, etiket={len(candidates['labels'])}"
+            if method == "ticks":
+                detail += f", tick L/R/T/B={'/'.join(str(candidates['ticks_found'][k]) for k in 'LRTB')}"
+            failure = GeoreferenceError(f"{exc} [{detail}]")
     finally:
         doc.close()
-    info = write_geopdf(source_pdf, output_pdf, fit)
-    if diagnostic_path is not None:
+
+    def tick_marks(page, raw_point, draw_line, upright_text):
+        orange = (1.0, 0.55, 0.0)
+        for x, y in candidates.get("tick_points", ()):
+            page.draw_rect(pymupdf.Rect(raw_point(x - 2.5, y - 2.5), raw_point(x + 2.5, y + 2.5)),
+                           color=orange, fill=orange, overlay=True)
+
+    def make_annotate():
+        magenta = (0.75, 0.0, 0.75)
+
         def annotate(page, raw_point, draw_line, upright_text):
-            magenta = (0.75, 0.0, 0.75)
-            if arp and arp.get("arp_xy"):
+            if method == "ticks":
+                tick_marks(page, raw_point, draw_line, upright_text)
+            if fit is not None and arp and arp.get("arp_xy"):
                 ax, ay = arp["arp_xy"]
                 draw_line((ax - 9, ay), (ax + 9, ay), color=magenta, width=1.2, overlay=True)
                 draw_line((ax, ay - 9), (ax, ay + 9), color=magenta, width=1.2, overlay=True)
                 page.draw_circle(raw_point(ax, ay), 7, color=magenta, width=1.2, overlay=True)
                 upright_text((ax + 10, ay - 8), "ARP (hesaplanan)", magenta)
-            off = "-" if not arp or arp.get("offset_m") is None else f"{arp['offset_m']:.1f} m"
-            upright_text((6.0, float(page.rect.height) - 5.0),
-                         f"GEOPDF pts={len(points)} RMS={fit['rms_m']:.2f} m MAX={fit['max_m']:.2f} m "
-                         f"| scale {fit['m_per_pt_x']:.2f}/{fit['m_per_pt_y']:.2f} m/pt | ARP offset {off}",
-                         magenta)
-        save_grid_diagnostic(source_pdf, diagnostic_path, roi_data, annotate=annotate)
+            if fit is not None:
+                off = "-" if not arp or arp.get("offset_m") is None else f"{arp['offset_m']:.1f} m"
+                text = (f"GEOPDF[{method}] pts={len(points)} RMS={fit['rms_m']:.0f} m ({fit['rms_pt']:.2f} pt) "
+                        f"MAX={fit['max_m']:.0f} m | scale {fit['m_per_pt_x']:.2f}/{fit['m_per_pt_y']:.2f} m/pt"
+                        + (f" | ARP offset {off}" if method == "lines" else ""))
+                colour = magenta
+            else:
+                text = f"GEOREF YOK[{method}]: {failure}"
+                colour = (0.85, 0.0, 0.0)
+            upright_text((6.0, float(page.rect.height) - 5.0), text, colour)
+        return annotate
+
+    if diagnostic_path is not None:
+        try:
+            save_grid_diagnostic(source_pdf, diagnostic_path, roi_data, annotate=make_annotate(), detector=detector)
+        except Exception:  # teshis gorseli asil isi engellemesin
+            pass
+
+    if failure is not None:
+        err = GeoreferenceError(str(failure))
+        err.report = report
+        raise err
+    info = write_geopdf(source_pdf, output_pdf, fit)
     report.update({
-        "rms_m": fit["rms_m"], "max_m": fit["max_m"],
+        "rms_m": fit["rms_m"], "max_m": fit["max_m"], "rms_pt": fit["rms_pt"],
         "m_per_pt_x": fit["m_per_pt_x"], "m_per_pt_y": fit["m_per_pt_y"],
         "corners_lat_lon": info["corners_lat_lon"],
         "arp_offset_m": None if not arp else arp["offset_m"],
@@ -289,62 +336,89 @@ def _roi_for_current_page(record: dict, page_rect: pymupdf.Rect) -> pymupdf.Rect
     return roi
 
 
-def run_aerodrome_geopdf(input_dir: Path, output_dir: Path, charts: Iterable[object] | None = None,
-                         manifest_path: Path | None = None, diagnostic_dir: Path | None = None):
-    """input_dir : donmus (north-up) PDF'ler, orn. HEDEF/01-Rotation
-    output_dir: GeoPDF'lerin yazilacagi klasor, orn. HEDEF/02-GeoPDF
-    manifest_path: istege bagli; yoksa input_dir veya HEDEF/roi_manifest.json aranir.
-    diagnostic_dir: verilirse her basarili sayfa icin grid + ARP + RMS iceren *_geopdf-diagnostic.png yazilir.
-    Hata/eksik durumlar sessiz gecilmez: sonuc listesine acik durum satiri eklenir."""
+def _georef_method(procedure: str, category: str) -> str | None:
+    """Hangi algoritma: aerodrome -> cizgili grid; Approach ve Radar Minimum Altitudes -> tick.
+    Arrival/Departure (tick yok) ve digerleri bu asamada islenmez."""
+    proc, cat = procedure.strip().upper(), category.strip().upper()
+    if proc == "AERODROME DIAGRAM":
+        return "lines"
+    if proc == "RADAR MINIMUM ALTITUDES" or cat == "APPROACH":
+        return "ticks"
+    return None
+
+
+def run_geopdf_stage(input_dir: Path, output_dir: Path, charts: Iterable[object] | None = None,
+                     manifest_path: Path | None = None, diagnostic_dir: Path | None = None,
+                     review_dir: Path | None = None):
+    """input_dir  : donmus (north-up) PDF'ler, orn. HEDEF/01-Rotation
+    output_dir : basarili GeoPDF'ler, orn. HEDEF/02-GeoPDF
+    review_dir : georef kurulamayanlarin kopyasi, varsayilan HEDEF/02-Georef-Kontrol
+    diagnostic_dir: verilirse her sayfa icin (basarisizlar dahil) *_geopdf-diagnostic.png yazilir.
+    Sonuc: [(dosya_adi, rapor)]; rapor["status"] "OK" | "SKIPPED: ..." | "ERROR: ...", rapor["method"]."""
     output_dir.mkdir(parents=True, exist_ok=True)
+    review_dir = review_dir or (output_dir.parent / "02-Georef-Kontrol")
     manifest = _find_manifest(input_dir, manifest_path)
     if manifest is None:
         return [("(roi_manifest.json)", {"status": f"ERROR: roi_manifest.json bulunamadi "
-                                                  f"({input_dir} veya {input_dir.parent})"})]
+                                                  f"({input_dir} veya {input_dir.parent})", "method": ""})]
     records = json.loads(manifest.read_text(encoding="utf-8"))
-    wanted = None
+
+    jobs: list[tuple[str, str]] = []  # (dosya, method)
     if charts is not None:
-        wanted = {str(getattr(c, "filename", "")) for c in charts
-                  if str(getattr(c, "procedure", "")).strip().upper() == "AERODROME DIAGRAM"}
+        for chart in charts:
+            method = _georef_method(str(getattr(chart, "procedure", "")), str(getattr(chart, "category", "")))
+            if method:
+                jobs.append((str(getattr(chart, "filename", "")), method))
+    else:
+        for filename, rec in records.items():
+            method = _georef_method(str(rec.get("procedure", "")), str(rec.get("category", "")))
+            if method:
+                jobs.append((filename, method))
 
     results = []
-    names = list(wanted) if wanted is not None else [
-        fn for fn, rec in records.items()
-        if str(rec.get("procedure", "")).strip().upper() == "AERODROME DIAGRAM" or "AERODROME DIAGRAM" in fn.upper()]
-    for filename in sorted(names):
+    for filename, method in sorted(set(jobs)):
         source = input_dir / filename
         record = records.get(filename)
+        target = output_dir / filename
+        review_target = review_dir / filename
         if not source.is_file():
-            results.append((filename, {"status": f"SKIPPED: PDF bulunamadi ({source.parent.name})"}))
+            results.append((filename, {"status": f"SKIPPED: PDF bulunamadi ({source.parent.name})", "method": method}))
             continue
         if not record or not record.get("roi"):
-            results.append((filename, {"status": "SKIPPED: manifest'te ROI kaydi yok"}))
-            continue
-        target = output_dir / filename
-        try:
-            with pymupdf.open(source) as probe:
-                roi = _roi_for_current_page(record, probe[0].rect)
-            diag_path = None if diagnostic_dir is None else diagnostic_dir / f"{Path(filename).stem}_geopdf-diagnostic.png"
-            rep = georeference_aerodrome_page(
-                source, {"x0": roi.x0, "y0": roi.y0, "x1": roi.x1, "y1": roi.y1}, target, diag_path)
-            rep["status"] = "OK"
-        except GeoreferenceError as exc:
-            rep = {"status": f"SKIPPED: {exc}"}
-        except Exception as exc:  # tek dosya hatasi toplu islemi durdurmasin
-            rep = {"status": f"ERROR: {type(exc).__name__}: {exc}"}
+            rep = {"status": "SKIPPED: manifest'te ROI kaydi yok", "method": method}
+        else:
+            try:
+                with pymupdf.open(source) as probe:
+                    roi = _roi_for_current_page(record, probe[0].rect)
+                diag = None if diagnostic_dir is None else diagnostic_dir / f"{Path(filename).stem}_geopdf-diagnostic.png"
+                rep = georeference_aerodrome_page(
+                    source, {"x0": roi.x0, "y0": roi.y0, "x1": roi.x1, "y1": roi.y1}, target, diag, method)
+                rep["status"] = "OK"
+            except GeoreferenceError as exc:
+                rep = {**getattr(exc, "report", {"method": method}), "status": f"SKIPPED: {exc}"}
+            except Exception as exc:  # tek dosya hatasi toplu islemi durdurmasin
+                rep = {"method": method, "status": f"ERROR: {type(exc).__name__}: {exc}"}
+        if rep["status"] == "OK":
+            review_target.unlink(missing_ok=True)      # onceki calistirmadan kalan kontrol kopyasi
+        else:
+            target.unlink(missing_ok=True)             # onceki calistirmadan kalan eski GeoPDF
+            review_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, review_target)        # kaynak 01-Rotation'da kalir, kopya kontrole gider
         results.append((filename, rep))
 
     with (output_dir / "geopdf_manifest.csv").open("w", newline="", encoding="utf-8-sig") as stream:
         writer = csv.writer(stream)
-        writer.writerow(("filename", "status", "lat_lines", "long_lines", "calculated", "calc_step",
-                         "control_points", "rms_m", "max_m", "m_per_pt_x", "m_per_pt_y", "arp_offset_m", "arp_note",
-                         "LL_lat_lon", "UL_lat_lon", "UR_lat_lon", "LR_lat_lon"))
+        writer.writerow(("filename", "method", "status", "lat_lines", "long_lines", "calculated", "calc_step",
+                         "control_points", "rms_m", "rms_pt", "max_m", "m_per_pt_x", "m_per_pt_y",
+                         "arp_offset_m", "arp_note", "LL_lat_lon", "UL_lat_lon", "UR_lat_lon", "LR_lat_lon"))
         for filename, rep in results:
             corners = rep.get("corners_lat_lon") or [("", "")] * 4
             writer.writerow([
-                filename, rep.get("status", ""), rep.get("lat_lines", ""), rep.get("long_lines", ""),
-                rep.get("calculated", ""), rep.get("calc_step", ""), rep.get("control_points", ""),
+                filename, rep.get("method", ""), rep.get("status", ""), rep.get("lat_lines", ""),
+                rep.get("long_lines", ""), rep.get("calculated", ""), rep.get("calc_step", ""),
+                rep.get("control_points", ""),
                 f"{rep['rms_m']:.2f}" if "rms_m" in rep else "",
+                f"{rep['rms_pt']:.2f}" if "rms_pt" in rep else "",
                 f"{rep['max_m']:.2f}" if "max_m" in rep else "",
                 f"{rep['m_per_pt_x']:.3f}" if "m_per_pt_x" in rep else "",
                 f"{rep['m_per_pt_y']:.3f}" if "m_per_pt_y" in rep else "",
@@ -353,3 +427,7 @@ def run_aerodrome_geopdf(input_dir: Path, output_dir: Path, charts: Iterable[obj
                 *[f"{c[0]:.7f},{c[1]:.7f}" if c[0] != "" else "" for c in corners],
             ])
     return results
+
+
+# main.py uyumlulugu: eski ad ayni asamayi calistirir (artik Approach ve Radar da islenir)
+run_aerodrome_geopdf = run_geopdf_stage

@@ -12,35 +12,55 @@ from orientation_turn import _collect_text_lines
 # Tick tabanli grid tespiti (Approach / Radar Minimum Altitudes)
 #
 # Bu chartlarda grid CIZGISI yoktur; ROI (cerceve) kenarlarinda kisa tick isaretleri ve
-# enlem/boylam degerleri vardir. Yontem:
-#   1. ROI kenarlarina dik, kisa, tek parcali cizgileri (tick) topla.
-#   2. Koordinat etiketlerini oku ve ROI'nin en yakin kenarina gore eksene ayir
-#      (sol/sag kenar -> LAT, ust/alt kenar -> LONG; harf yalniz ipucu).
-#   3. Her etiketi kendi kenarindaki (veya karsi kenardaki) tick'e bagla; iki kenarda da tick
-#      varsa cizgi iki tick'ten gecer (egimli meridyenler dahil), tek kenarda varsa egim 0 alinir.
-#   4. Sonuc, aerodrome grid ile AYNI veri yapisinda dondurulur: sonraki asamalar
-#      (hesaplanan cizgiler, afin uydurma, GeoPDF yazimi) degismeden calisir.
+# enlem/boylam degerleri vardir. Donme bir onceki adimda tamamlandigi icin sayfa kuzey-yukaridir:
+#   * YATAY tick  -> LAT (enlem)   (sol/sag kenar)
+#   * DIKEY tick  -> LONG (boylam) (ust/alt kenar)
+# Yontem:
+#   1. ROI kenarlarindaki kisa, tek parcali, kenara dik tum cizgiler "aday tick" olarak toplanir.
+#   2. Koordinat etiketleri okunur. Desteklenen bicimler:
+#        39° N | 40° 30' N | 40°16'00" N      (harfli)
+#        40-20 | 32-30 | 35-10-30              (DD-MM[-SS], harfsiz; yarim kure N/E varsayilir,
+#                                               sayfadaki ARP satirinda S/W varsa o kullanilir)
+#   3. TICK IMZASI (cizgi kalinligi + boy) her yonelim icin (yatay / dikey) AYRI ve ETIKETLERE gore secilir:
+#      etiketlerin yanina en cok etiketi dusuren, karsi kenarda esi olan grup gercek tick'tir.
+#      (Tablo ayiricilari, profil cizgileri gibi diger kisa cizgiler boylece elenir; sayica cok olsalar da.)
+#   4. Etiket <-> tick eslestirmesi mesafeye gore kucukten buyuge, her tick ve etiket tek kullanimliktir.
+#   5. Tick'in karsi kenarinda da tick varsa cizgi iki tick'ten gecer (egimli meridyenler dahil),
+#      yoksa egim 0 alinir.
+#   6. Sonuc aerodrome grid ile AYNI veri yapisindadir; ek olarak teshis icin eslesmeyen etiketler
+#      ve kullanilmayan tick'ler dondurulur.
 # ---------------------------------------------------------------------------
 
-_LABEL_RE = re.compile(
+_DASHES = "-\u2010\u2011\u2012\u2013\u2014\u2015\u2212\u00ad"   # tire cesitleri (font/kodlama farklari)
+_DASH = f"[{re.escape(_DASHES)}]"
+
+# Harfli bicimler:  39° N | 40° 30' N | 40°16'00" N
+_HEM_RE = re.compile(
     r"(?<![\d.,])(\d{1,3})\s*[°º˚]\s*"
     r"(?:(\d{1,2}(?:[.,]\d+)?)\s*['′’]\s*"
     r"(?:(\d{1,2}(?:[.,]\d+)?)\s*(?:[\"″”]|['′’]{2}))?)?"
     r"\s*([NSEW])\b",
     re.IGNORECASE,
 )
+# Harfsiz tire bicimi: 40-20 | 32-30 | 35-10-30  (bir satirda birden fazla olabilir: "32-20 32-30")
+_DASH_TOKEN_RE = re.compile(rf"(?<![\d{re.escape(_DASHES)}])(\d{{1,3}})\s*{_DASH}\s*(\d{{2}})(?:\s*{_DASH}\s*(\d{{2}}))?(?![\d{re.escape(_DASHES)}])")
+# ARP satiri (yalniz yarim kure harfleri icin): 39° 56.99' N - 032° 41.78' E
+_ARP_HEM_RE = re.compile(r"\d{1,2}\s*[°º˚]\s*\d{1,2}(?:[.,]\d+)?\s*['′’]?\s*([NS])\s*[-–]\s*"
+                         r"\d{1,3}\s*[°º˚]\s*\d{1,2}(?:[.,]\d+)?\s*['′’]?\s*([EW])", re.IGNORECASE)
 
 _TICK_MIN, _TICK_MAX = 3.0, 18.0
-_EDGE_TOL = 2.5          # tick ucu ile ROI kenari arasi
-_LABEL_EDGE_MAX = 45.0   # etiket merkezi en fazla bu kadar uzak olabilir
-_OWN_TICK_TOL = 16.0     # etiket ile kendi kenarindaki tick arasi (kenar boyunca)
+_EDGE_TOL = 2.5          # tick kenara dokunur/keser toleransi
+_LABEL_EDGE_MAX = 45.0   # etiket merkezi ROI kenarina en fazla bu kadar uzak olabilir
+_LABEL_TICK_TOL = 16.0   # etiket ile tick arasi (kenar boyunca)
+_WIDTH_GAP = 0.06        # ayni imza: cizgi kalinligi farki
 _MAX_TILT = math.tan(math.radians(6.0))
 
 
-def _collect_ticks(page: pymupdf.Page, roi: pymupdf.Rect) -> dict[str, list[float]]:
-    """{'L','R','T','B'} -> kenar boyunca tick konumlari (gorunen sayfa uzayi)."""
+# ------------------------------------------------------------------ aday tick'ler
+def _collect_tick_candidates(page: pymupdf.Page, roi: pymupdf.Rect) -> list[tuple[str, float, float, float]]:
+    """[(kenar, kenar boyunca konum, boy, cizgi kalinligi)] -- imza filtresi YOK."""
     rm = page.rotation_matrix
-    raw = {"L": [], "R": [], "T": [], "B": []}
+    cand = []
     for drawing in page.get_drawings():
         items = drawing.get("items", ())
         if len(items) != 1 or items[0][0] != "l":
@@ -49,22 +69,87 @@ def _collect_ticks(page: pymupdf.Page, roi: pymupdf.Rect) -> dict[str, list[floa
         length = math.hypot(a.x - b.x, a.y - b.y)
         if not (_TICK_MIN <= length <= _TICK_MAX):
             continue
-        if abs(a.y - b.y) <= 0.6:  # yatay tick -> sol/sag kenar
+        width = float(drawing.get("width") or 0.0)
+        if abs(a.y - b.y) <= 0.6:  # yatay -> sol/sag kenar
             y = (a.y + b.y) / 2
             if roi.y0 - 2 <= y <= roi.y1 + 2:
-                xs = (min(a.x, b.x), max(a.x, b.x))
-                if min(abs(v - roi.x0) for v in xs) <= _EDGE_TOL:
-                    raw["L"].append(y)
-                if min(abs(v - roi.x1) for v in xs) <= _EDGE_TOL:
-                    raw["R"].append(y)
-        elif abs(a.x - b.x) <= 0.6:  # dikey tick -> ust/alt kenar
+                lo, hi = min(a.x, b.x), max(a.x, b.x)
+                if lo - _EDGE_TOL <= roi.x0 <= hi + _EDGE_TOL:   # tick kenara dokunur veya kenari keser
+                    cand.append(("L", y, length, width))
+                if lo - _EDGE_TOL <= roi.x1 <= hi + _EDGE_TOL:
+                    cand.append(("R", y, length, width))
+        elif abs(a.x - b.x) <= 0.6:  # dikey -> ust/alt kenar
             x = (a.x + b.x) / 2
             if roi.x0 - 2 <= x <= roi.x1 + 2:
-                ys = (min(a.y, b.y), max(a.y, b.y))
-                if min(abs(v - roi.y0) for v in ys) <= _EDGE_TOL:
-                    raw["T"].append(x)
-                if min(abs(v - roi.y1) for v in ys) <= _EDGE_TOL:
-                    raw["B"].append(x)
+                lo, hi = min(a.y, b.y), max(a.y, b.y)
+                if lo - _EDGE_TOL <= roi.y0 <= hi + _EDGE_TOL:
+                    cand.append(("T", x, length, width))
+                if lo - _EDGE_TOL <= roi.y1 <= hi + _EDGE_TOL:
+                    cand.append(("B", x, length, width))
+    return cand
+
+
+def _signature_groups(cands: list) -> list[list]:
+    """Aday tick'leri imzaya (cizgi kalinligi ~ boy) gore gruplar. Yuvarlama yerine kalinlikta 'komsu fark' kullanilir."""
+    groups: list[list] = []
+    by_width = sorted(cands, key=lambda c: c[3])
+    current: list = []
+    for c in by_width:
+        if current and c[3] - current[-1][3] > _WIDTH_GAP:
+            groups.append(current)
+            current = []
+        current.append(c)
+    if current:
+        groups.append(current)
+    out: list[list] = []
+    for g in groups:  # ayni kalinlikta farkli boylar (kisa tick / uzun ayirici) ayrilir
+        g = sorted(g, key=lambda c: c[2])
+        cur: list = []
+        for c in g:
+            if cur and c[2] > 1.6 * cur[0][2]:
+                out.append(cur)
+                cur = []
+            cur.append(c)
+        if cur:
+            out.append(cur)
+    return out
+
+
+def _select_ticks(cands: list, labels: list[dict], roi: pymupdf.Rect) -> dict[str, list[float]]:
+    """Yatay ve dikey tick'ler icin imzayi ETIKETLERE gore sec (sayica cogunluk degil)."""
+    opposite = {"L": "R", "R": "L", "T": "B", "B": "T"}
+    edge_pos = {"L": roi.x0, "R": roi.x1, "T": roi.y0, "B": roi.y1}
+    kept: list = []
+    for edges, axis in ((("L", "R"), "LAT"), (("T", "B"), "LONG")):
+        group_cands = [c for c in cands if c[0] in edges]
+        if not group_cands:
+            continue
+        line_length = (roi.x1 - roi.x0) if axis == "LAT" else (roi.y1 - roi.y0)
+        best = None
+        for group in _signature_groups(group_cands):
+            matched, gaps = set(), 0.0
+            for i, lab in enumerate(labels):
+                for edge in edges:
+                    dist = abs((lab["x"] if axis == "LAT" else lab["y"]) - edge_pos[edge])
+                    if dist > _LABEL_EDGE_MAX:
+                        continue
+                    along = lab["y"] if axis == "LAT" else lab["x"]
+                    gap = min((abs(c[1] - along) for c in group if c[0] == edge), default=None)
+                    if gap is not None and gap <= _LABEL_TICK_TOL:
+                        matched.add(i)
+                        gaps += gap
+                        break
+            partners = 0
+            for c in group:
+                if any(o[0] == opposite[c[0]] and abs(o[1] - c[1]) <= line_length * _MAX_TILT for o in group):
+                    partners += 1
+            score = (len(matched), partners, -gaps)
+            if best is None or score > best[0]:
+                best = (score, group)
+        kept.extend(best[1] if best and best[0][0] > 0 else group_cands)
+    raw = {"L": [], "R": [], "T": [], "B": []}
+    for edge, pos, _length, _width in kept:
+        raw[edge].append(pos)
     ticks = {}
     for edge, values in raw.items():
         unique: list[float] = []
@@ -75,30 +160,57 @@ def _collect_ticks(page: pymupdf.Page, roi: pymupdf.Rect) -> dict[str, list[floa
     return ticks
 
 
+# ------------------------------------------------------------------ etiketler
+def _page_hemispheres(page: pymupdf.Page) -> tuple[str, str]:
+    """Harfsiz etiketler icin yarim kure: ARP satirindan (N/S, E/W); yoksa N ve E."""
+    for line in _collect_text_lines(page, page.rect):
+        m = _ARP_HEM_RE.search(line["text"])
+        if m:
+            return m.group(1).upper(), m.group(2).upper()
+    return "N", "E"
+
+
+def _label_entry(text, degrees, minutes, seconds, hemisphere, x, y):
+    minutes_f = float((minutes or "0").replace(",", "."))
+    seconds_f = float((seconds or "0").replace(",", "."))
+    if minutes_f >= 60 or seconds_f >= 60:
+        return None
+    value = float(degrees) + minutes_f / 60.0 + seconds_f / 3600.0
+    if value > 180.0 or (hemisphere in ("N", "S") and value > 90.0):
+        return None
+    return {"text": text, "hemisphere": hemisphere, "abs_value": value,
+            "letter_axis": None if hemisphere is None else ("LAT" if hemisphere in "NS" else "LONG"),
+            "x": x, "y": y}
+
+
 def _parse_labels(page: pymupdf.Page, roi: pymupdf.Rect) -> list[dict]:
     margin = _LABEL_EDGE_MAX + 5.0
     area = pymupdf.Rect(roi.x0 - margin, roi.y0 - margin, roi.x1 + margin, roi.y1 + margin) & page.rect
     labels = []
     for line in _collect_text_lines(page, area):
-        found = list(_LABEL_RE.finditer(line["text"]))
-        if len(found) != 1:  # "37° 53.89' N - 040° 12.50' E" (ARP) gibi cok koordinatli satirlar grid degildir
+        text = line["text"].strip()
+        rect, (dx, dy) = line["rect"], line["dir"]
+        cx, cy = (rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2
+        found = list(_HEM_RE.finditer(text))
+        if len(found) == 1 and len(text) - (found[0].end() - found[0].start()) <= 3:
+            m = found[0]
+            entry = _label_entry(text, m.group(1), m.group(2), m.group(3), m.group(4).upper(), cx, cy)
+            if entry:
+                labels.append(entry)
             continue
-        m = found[0]
-        if len(line["text"]) - (m.end() - m.start()) > 3:  # etiket satirinin tamamidir; baska metin karisiksa atla
+        if found:
             continue
-        value = float(m.group(1)) + float((m.group(2) or "0").replace(",", ".")) / 60.0 \
-            + float((m.group(3) or "0").replace(",", ".")) / 3600.0
-        hemisphere = m.group(4).upper()
-        if value > (90.0 if hemisphere in "NS" else 180.0):
+        # harfsiz: satir yalniz etiketlerden olusur ("40-20" veya birlesik "32-20 32-30")
+        tokens = list(_DASH_TOKEN_RE.finditer(text))
+        if not tokens or _DASH_TOKEN_RE.sub("", text).strip():
             continue
-        if hemisphere in "SW":
-            value = -value
-        rect = line["rect"]
-        labels.append({
-            "text": m.group(0).strip(), "hemisphere": hemisphere, "value": value,
-            "letter_axis": "LAT" if hemisphere in "NS" else "LONG",
-            "x": (rect.x0 + rect.x1) / 2, "y": (rect.y0 + rect.y1) / 2,
-        })
+        extent = abs(dx) * rect.width + abs(dy) * rect.height   # okuma yonundeki uzunluk
+        for m in tokens:
+            t = ((m.start() + m.end()) / 2) / max(len(text), 1) - 0.5   # satir icindeki konum (-0.5..0.5)
+            entry = _label_entry(m.group(0), m.group(1), m.group(2), m.group(3), None,
+                                 cx + dx * t * extent, cy + dy * t * extent)
+            if entry:
+                labels.append(entry)
     return labels
 
 
@@ -111,77 +223,171 @@ def _nearest(values: list[float], target: float, tolerance: float):
     return best  # (mesafe, deger) | None
 
 
+# ------------------------------------------------------------------ ana islev
+def _reconcile_values(rows: list[dict], axis: str) -> list[str]:
+    """Esit aralikli tick dizisinde (grid araliklari esittir) etiket degerleri de aritmetik dizi olmalidir.
+    Bir etiket (ör. 37-30 yerine 37-40 yazilmis) dizinin cogunluguyla celisiyorsa beklenen degerle duzeltilir.
+    Aralik esit degilse veya cogunluk yoksa DOKUNULMAZ (sonradan artik/RMS kontrolu kontrole dusurur)."""
+    n = len(rows)
+    if n < 3:
+        return []
+    pos = [r["item"][0] for r in rows]
+    gaps = [pos[i + 1] - pos[i] for i in range(n - 1)]
+    median_gap = sorted(gaps)[len(gaps) // 2]
+    if median_gap <= 0 or any(abs(g - median_gap) > 0.10 * median_gap for g in gaps):
+        return []
+    sign = -1.0 if axis == "LAT" else 1.0       # LAT: asagi inildikce azalir; LONG: saga gidildikce artar
+    vals = [r["item"][4] for r in rows]
+    steps = [round(sign * (vals[i + 1] - vals[i]), 6) for i in range(n - 1)]
+    good = [s for s in steps if s > 1e-6]
+    if not good:
+        return []
+    step = max(set(good), key=lambda s: (good.count(s), -s))
+    best = None
+    for j in range(n):
+        agree = sum(1 for i in range(n) if abs(vals[i] - (vals[j] + sign * (i - j) * step)) < 1e-4)
+        if best is None or agree > best[0]:
+            best = (agree, j)
+    agree, j = best
+    wrong = n - agree
+    if agree < max(2, n // 2 + 1) or wrong == 0 or wrong > max(1, n // 3):
+        return []
+    notes = []
+    for i, r in enumerate(rows):
+        expected = vals[j] + sign * (i - j) * step
+        if abs(vals[i] - expected) < 1e-4:
+            continue
+        a, start, end, caption, value, hem, slope, center = r["item"]
+        new_caption = _format_coordinate(expected, axis, hem)
+        r["item"] = (a, start, end, new_caption, expected, hem, slope, center)
+        notes.append(f"{axis} etiketi duzeltildi: {caption} -> {new_caption} (tick araliklari esit, dizi {step * 60:.0f}' adimli)")
+    return notes
+
+
 def detect_tick_grid_candidates(page: pymupdf.Page, roi: pymupdf.Rect) -> dict:
-    ticks = _collect_ticks(page, roi)
     labels = _parse_labels(page, roi)
+    cands = _collect_tick_candidates(page, roi)
+    ticks = _select_ticks(cands, labels, roi)
+    lat_hem, lon_hem = _page_hemispheres(page)
     center_x, center_y = (roi.x0 + roi.x1) / 2, (roi.y0 + roi.y1) / 2
+    edge_pos = {"L": roi.x0, "R": roi.x1, "T": roi.y0, "B": roi.y1}
+    opposite = {"L": "R", "R": "L", "T": "B", "B": "T"}
 
-    lines = {"LAT": {}, "LONG": {}}   # kilit: (kullanilan tick pozisyonu) -> (offset, satir)
-    used_points: list[tuple[float, float]] = []
-    for lab in labels:
-        distances = {"L": abs(lab["x"] - roi.x0), "R": abs(lab["x"] - roi.x1),
+    # --- aday uret: (maliyet, etiket, eksen, kenar, tick) ---
+    candidates = []
+    for i, lab in enumerate(labels):
+        edge_dist = {"L": abs(lab["x"] - roi.x0), "R": abs(lab["x"] - roi.x1),
                      "T": abs(lab["y"] - roi.y0), "B": abs(lab["y"] - roi.y1)}
-        edge = min(distances, key=distances.get)
-        if distances[edge] > _LABEL_EDGE_MAX:
+        for edge, dist in edge_dist.items():
+            if dist > _LABEL_EDGE_MAX:
+                continue
+            axis = "LAT" if edge in ("L", "R") else "LONG"
+            along = lab["y"] if axis == "LAT" else lab["x"]
+            # harfli etiket harfi ile celisen eksende (ters basilmis chart) hafif ceza ile yine aday olur;
+            # yatay tick = LAT, dikey tick = LONG kurali konuma gore belirler
+            penalty = 5.0 if (lab["letter_axis"] and lab["letter_axis"] != axis) else 0.0
+            line_length = (roi.x1 - roi.x0) if axis == "LAT" else (roi.y1 - roi.y0)
+            for tick in ticks[edge]:
+                gap = abs(tick - along)
+                if gap <= _LABEL_TICK_TOL:
+                    # iki kenarli chartta gercek tick'in karsi kenarda da es tick'i vardir; esi olmayan adaylar cezalandirilir
+                    lonely = bool(ticks[opposite[edge]]) and not _nearest(ticks[opposite[edge]], tick, line_length * _MAX_TILT)
+                    candidates.append((gap + 0.02 * dist + penalty + (4.0 if lonely else 0.0), i, axis, edge, tick))
+
+    # --- acgozlu atama: en kucuk maliyet once; etiket ve tick tek kullanimlik ---
+    used_labels: set[int] = set()
+    used_ticks: set[tuple[str, float]] = set()
+    assigned = []
+    for cost, i, axis, edge, tick in sorted(candidates):
+        if i in used_labels or (edge, tick) in used_ticks:
             continue
-        axis = "LAT" if edge in ("L", "R") else "LONG"
+        used_labels.add(i)
+        used_ticks.add((edge, tick))
+        assigned.append((cost, i, axis, edge, tick))
+
+    raw_lines: dict[str, list[dict]] = {"LAT": [], "LONG": []}
+    lines = {"LAT": {}, "LONG": {}}
+    tick_points: list[tuple[float, float]] = []
+    # karsi kenar tick'i yalniz BIR cizgiye ait olabilir: en yakin olan kazanir
+    opp_claim: dict[tuple[str, float], tuple[float, int]] = {}
+    for cost, i, axis, edge, tick in assigned:
+        line_length = (roi.x1 - roi.x0) if axis == "LAT" else (roi.y1 - roi.y0)
+        found = _nearest(ticks[opposite[edge]], tick, line_length * _MAX_TILT)
+        if found:
+            key = (opposite[edge], found[1])
+            if key not in opp_claim or found[0] < opp_claim[key][0]:
+                opp_claim[key] = (found[0], i)
+    for cost, i, axis, edge, tick in assigned:
+        lab = labels[i]
         horizontal = axis == "LAT"
-        opposite = {"L": "R", "R": "L", "T": "B", "B": "T"}[edge]
-        along = lab["y"] if horizontal else lab["x"]
-        line_length = (roi.x1 - roi.x0) if horizontal else (roi.y1 - roi.y0)  # cizgi boyu
-
-        own = _nearest(ticks[edge], along, _OWN_TICK_TOL)
-        anchor = own[1] if own else along
-        opp = _nearest(ticks[opposite], anchor, line_length * _MAX_TILT + (0.0 if own else 10.0))
-        if own is None and opp is None:
-            continue
-
-        def edge_coord(e):
-            return {"L": roi.x0, "R": roi.x1, "T": roi.y0, "B": roi.y1}[e]
-
+        opp_edge = opposite[edge]
+        line_length = (roi.x1 - roi.x0) if horizontal else (roi.y1 - roi.y0)
+        opp = _nearest(ticks[opp_edge], tick, line_length * _MAX_TILT)
+        if opp and opp_claim.get((opp_edge, opp[1]), (0, i))[1] != i:
+            opp = None  # bu karsi tick baska bir cizgiye daha yakin -> bu cizgi tek kenarli kalir
         slope = 0.0
-        if own and opp:
-            p1, p2 = (edge_coord(edge), own[1]), (edge_coord(opposite), opp[1])
-            t1, v1 = p1  # (kenar koordinati, tick konumu): LAT -> (x, y); LONG -> (y, x)
-            t2, v2 = p2
+        points = [(edge_pos[edge], tick)]
+        if opp:
+            t1, v1 = edge_pos[edge], tick
+            t2, v2 = edge_pos[opp_edge], opp[1]
             slope = (v2 - v1) / (t2 - t1) if t2 != t1 else 0.0
             if abs(slope) > _MAX_TILT:
                 opp, slope = None, 0.0
-        # cizgi: yatay icin y = a + slope*(x-c), dikey icin x = a + slope*(y-c)
-        if own:
-            t_ref, v_ref = edge_coord(edge), own[1]
-            points = [(edge_coord(edge), own[1])] + ([(edge_coord(opposite), opp[1])] if opp else [])
-        else:
-            t_ref, v_ref = edge_coord(opposite), opp[1]
-            points = [(edge_coord(opposite), opp[1])]
+            else:
+                points.append((edge_pos[opp_edge], opp[1]))
         center = center_x if horizontal else center_y
-        a = v_ref + slope * (center - t_ref)
-        offset = (own[0] if own else opp[0])
-        hemisphere = lab["hemisphere"]
+        a = tick + slope * (center - edge_pos[edge])
+        hem = lab["hemisphere"]
         expected = ("N", "S") if axis == "LAT" else ("E", "W")
-        if hemisphere not in expected:  # harfi ters basilmis chart
-            hemisphere = expected[0] if lab["value"] >= 0 else expected[1]
-        caption = _format_coordinate(lab["value"], axis, hemisphere)
+        if hem not in expected:  # harfsiz etiket veya ters basilmis harf
+            hem = lat_hem if axis == "LAT" else lon_hem
+            if hem not in expected:
+                hem = expected[0]
+        value = lab["abs_value"] if hem in ("N", "E") else -lab["abs_value"]
+        caption = _format_coordinate(value, axis, hem)
         start, end = ((roi.x0, roi.x1) if horizontal else (roi.y0, roi.y1))
-        item = (a, start, end, caption, lab["value"], hemisphere, slope, center)
-        key = round(lab["value"], 6)
-        old = lines[axis].get(key)
-        if old is None or offset < old[0]:
-            lines[axis][key] = (offset, item, points, "two-edge" if (own and opp) else "single-edge")
+        item = (a, start, end, caption, value, hem, slope, center)
+        raw_lines[axis].append({"cost": cost, "item": item, "points": points,
+                                "mode": "two-edge" if opp else "single-edge"})
+
+    corrections: list[str] = []
+    for axis in ("LAT", "LONG"):
+        rows = sorted(raw_lines[axis], key=lambda r: r["item"][0])
+        corrections.extend(_reconcile_values(rows, axis))
+        for r in rows:  # ayni degerli (duzeltme sonrasi hala cakisan) satirlardan en dusuk maliyetli kalir
+            key = round(r["item"][4], 6)
+            old = lines[axis].get(key)
+            if old is None or r["cost"] < old[0]:
+                lines[axis][key] = (r["cost"], r["item"], r["points"], r["mode"])
 
     lat = sorted((v[1] for v in lines["LAT"].values()), key=lambda it: it[0])
     lon = sorted((v[1] for v in lines["LONG"].values()), key=lambda it: it[0])
     for axis in ("LAT", "LONG"):
-        for _off, _item, pts, _mode in lines[axis].values():
-            used_points.extend((p[0], p[1]) if axis == "LAT" else (p[1], p[0]) for p in pts)
+        for _c, _item, pts, _mode in lines[axis].values():
+            tick_points.extend((p[0], p[1]) if axis == "LAT" else (p[1], p[0]) for p in pts)
+
+    # teshis: kullanilmayan tick'ler ve eslesmeyen etiketler
+    unused_ticks = []
+    for edge, values in ticks.items():
+        for v in values:
+            if (edge, v) in used_ticks:
+                continue
+            claimed = any(k == (edge, v) for k in opp_claim)
+            if not claimed:
+                unused_ticks.append((edge_pos[edge], v) if edge in ("L", "R") else (v, edge_pos[edge]))
+    unmatched_labels = [(lab["text"], lab["x"], lab["y"]) for i, lab in enumerate(labels)
+                        if i not in used_labels
+                        and min(abs(lab["x"] - roi.x0), abs(lab["x"] - roi.x1),
+                                abs(lab["y"] - roi.y0), abs(lab["y"] - roi.y1)) <= 24.0]  # gercek etiketler kenara yakindir (chart no gibi metinler hesaba katilmaz)
 
     calculated, calculation = _calculated_complement(
         {"LAT": lat, "LONG": lon}, float(page.rect.width), float(page.rect.height), roi, labels)
-    modes = {m for ax in ("LAT", "LONG") for _o, _i, _p, m in lines[ax].values()}
+    modes = {m for ax in ("LAT", "LONG") for _c, _i, _p, m in lines[ax].values()}
     return {
         "LAT": lat, "LONG": lon, "CALCULATED": calculated, "labels": labels,
         "calculation": calculation, "roi": roi,
-        "method": "ticks", "tick_points": used_points,
+        "method": "ticks", "tick_points": tick_points,
+        "unused_ticks": unused_ticks, "unmatched_labels": unmatched_labels, "label_corrections": corrections,
         "tick_mode": "two-edge" if modes == {"two-edge"} else ("/".join(sorted(modes)) if modes else ""),
         "ticks_found": {k: len(v) for k, v in ticks.items()},
     }

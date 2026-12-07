@@ -147,21 +147,33 @@ def _differences_map(doc: pymupdf.Document, font_xref: int) -> dict[int, str]:
         return {}
 
 
-def _font_decoders(page: pymupdf.Page) -> dict[str, dict[int, str]]:
-    doc = page.parent  # onbellek YOK: id(doc) yeniden kullanilinca baska PDF'in kodlamasi karisiyordu
-    dec: dict[str, dict[int, str]] = {}
+def _font_decoders(page: pymupdf.Page) -> dict[str, dict]:
+    """Yazi tipi adi -> {"map": {kod: karakter}, "always": bool}.
+    "always": fontta /ToUnicode YOKSA PyMuPDF karakterleri ham glyph KODU olarak verir; bu kodlar yazdirilabilir
+    aralikta (orn. '!3700' = '28-00') olsa bile Differences ile cozulmelidir. ToUnicode varsa metin zaten
+    dogrudur ve kodla esleme yanlis sonuc verir -> yalniz kontrol karakteri gorulurse cozulur."""
+    doc = page.parent
+    dec: dict[str, dict] = {}
     for f in page.get_fonts(full=True):
         name = str(f[3]).split("+")[-1]
         mp = _differences_map(doc, f[0])
-        if mp:
-            dec.setdefault(name, {}).update(mp)
+        if not mp:
+            continue
+        try:
+            no_unicode_map = doc.xref_get_key(f[0], "ToUnicode")[0] in ("null", "")
+        except Exception:
+            no_unicode_map = False
+        entry = dec.setdefault(name, {"map": {}, "always": False})
+        entry["map"].update(mp)
+        entry["always"] = entry["always"] or no_unicode_map
     return dec
 
 
-def _span_text(span: dict, decoders: dict[str, dict[int, str]]) -> str:
+def _span_text(span: dict, decoders: dict[str, dict]) -> str:
     chars = [c["c"] for c in span.get("chars", [])]
-    mp = decoders.get(str(span.get("font", "")).split("+")[-1])
-    if mp and any(ord(c) < 32 for c in chars):  # bozuk (kontrol karakterli) metin -> coz
+    entry = decoders.get(str(span.get("font", "")).split("+")[-1])
+    if entry and (entry["always"] or any(ord(c) < 32 for c in chars)):
+        mp = entry["map"]
         return "".join(mp.get(ord(c), c) for c in chars)
     return "".join(chars)
 

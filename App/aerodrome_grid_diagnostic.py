@@ -34,6 +34,9 @@ def _expanded_roi(roi: pymupdf.Rect, page: pymupdf.Page) -> pymupdf.Rect:
     )
 
 
+LINE_OPACITY = 0.45   # teshis cizgileri yari saydam (alttaki gercek cizgi/tick gorunsun)
+TEXT_OPACITY = 1.0
+TEXT_SIZE = 9.0       # aciklama yazilari (beyaz dolgulu kutu icinde, cizgilerin onunde)
 _MAX_TILT = math.tan(math.radians(5.0))  # izgara cizgileri sayfaya gore hafif egik olabilir (yakinsama / 90°'ye yuvarlama)
 
 
@@ -360,6 +363,8 @@ def save_grid_diagnostic(source_pdf: Path, output_image: Path, roi_data: dict, a
             return pymupdf.Point(x, y) * derotation
 
         def draw_line(p1, p2, **kwargs):
+            # yari saydam: alttaki gercek cizgi/tick gorunsun diye
+            kwargs.setdefault("stroke_opacity", LINE_OPACITY)
             page.draw_line(raw_point(*p1), raw_point(*p2), **kwargs)
 
         def insert_text(point, text, **kwargs):
@@ -372,30 +377,61 @@ def save_grid_diagnostic(source_pdf: Path, output_image: Path, roi_data: dict, a
                 return (0.0, fixed + slope * (0.0 - center)), (width, fixed + slope * (width - center))
             return (fixed + slope * (0.0 - center), 0.0), (fixed + slope * (height - center), height)
 
-        def caption_at(item, axis):
+        def caption_at(item, axis, k=0):
             p1, p2 = extend(item, axis)
-            return (5.0, max(10.0, p1[1] - 4.0)) if axis == "LAT" else (p1[0] + 3.0, 22.0)
+            # boylam basliklari birbirine yakinsa iki sira halinde (k cift/tek) dizilir
+            return (5.0, max(12.0, p1[1] - 4.0)) if axis == "LAT" else (p1[0] + 3.0, 25.0 + (k % 2) * 12.5)
 
-        def upright_text(point, text, color):
-            # Sayfa /Rotate'li ise metin gorunumde dik dursun
-            page.insert_text(raw_point(*point), text, fontsize=7, color=color,
-                             rotate=(page.rotation % 360), overlay=True)
+        pending: list[tuple[tuple[float, float], str, tuple, float]] = []
+
+        def upright_text(point, text, color, size=TEXT_SIZE):
+            """Yaziyi siraya al; tum cizgiler cizildikten SONRA beyaz dolgulu kutuyla one cizilir."""
+            pending.append((point, text, color, size))
+
+        def flush_texts():
+            def wrap(text, size, limit):
+                words, lines_, cur = text.split(" "), [], ""
+                for w in words:
+                    trial = (cur + " " + w).strip()
+                    if cur and pymupdf.get_text_length(trial, fontname="helv", fontsize=size) > limit:
+                        lines_.append(cur)
+                        cur = w
+                    else:
+                        cur = trial
+                if cur:
+                    lines_.append(cur)
+                return lines_
+
+            for (x, y), text, color, size in pending:
+                rows = wrap(text, size, width - 10.0)
+                step = size + 3.0
+                bottom_up = y > height * 0.5
+                for k, row in enumerate(rows):
+                    # alt notlarda satirlar yukari, ust notlarda asagi dizilir
+                    ry = y - (len(rows) - 1 - k) * step if bottom_up else y + k * step
+                    tw = pymupdf.get_text_length(row, fontname="helv", fontsize=size)
+                    rx = min(max(x, 3.0), max(3.0, width - tw - 3.0))
+                    box = pymupdf.Rect(raw_point(rx - 2.0, ry - 0.85 * size - 1.0), raw_point(rx + tw + 2.0, ry + 0.28 * size + 1.0))
+                    box.normalize()
+                    page.draw_rect(box, color=None, fill=(1, 1, 1), fill_opacity=0.9, overlay=True)
+                    page.insert_text(raw_point(rx, ry), row, fontsize=size, color=color,
+                                     rotate=(page.rotation % 360), overlay=True, fill_opacity=TEXT_OPACITY)
 
         # Confirmed grid lines: red LAT, blue LONG. Each is extended to page edges.
         for axis, color in (("LAT", (1, 0, 0)), ("LONG", (0, 0.25, 1))):
-            for item in candidates[axis]:
+            for k, item in enumerate(candidates[axis]):
                 p1, p2 = extend(item, axis)
-                draw_line(p1, p2, color=color, width=1.35, overlay=True)
-                upright_text(caption_at(item, axis), item[3], color)
+                draw_line(p1, p2, color=color, width=1.0, overlay=True)
+                upright_text(caption_at(item, axis, k), item[3], color)
 
         # Calculated grid lines: green, with extrapolated DMS coordinate values.
         green = (0.1, 0.65, 0.1)
-        for item in candidates["CALCULATED"]:
+        for k, item in enumerate(candidates["CALCULATED"]):
             axis = candidates["calculation"]["axis"]
             p1, p2 = extend(item, axis)
             half = candidates["calculation"].get("step") == "half"
-            draw_line(p1, p2, color=green, width=1.5, overlay=True, dashes="[5 3] 0" if half else None)
-            upright_text(caption_at(item, axis), item[3], green)
+            draw_line(p1, p2, color=green, width=1.1, overlay=True, dashes="[5 3] 0" if half else None)
+            upright_text(caption_at(item, axis, k), item[3], green)
 
         calc = candidates["calculation"]
         if calc is None:
@@ -408,10 +444,11 @@ def save_grid_diagnostic(source_pdf: Path, output_image: Path, roi_data: dict, a
             out = ", ".join(f"{pos:+.0f}pt" for pos, _cap in calc["outside"])
             note = (f"GRID LAT={len(candidates['LAT'])} LONG={len(candidates['LONG'])} | CALC {calc['axis']}: "
                     f"none fits the page (next lines at {out})")
-        upright_text((6.0, 9.0), note, (0.55, 0.0, 0.55))
+        upright_text((6.0, 12.0), note, (0.55, 0.0, 0.55))
 
         if annotate is not None:  # ek isaretler (ör. GeoPDF'de ARP noktasi); gorunen sayfa uzayinda cagrilir
             annotate(page, raw_point, draw_line, upright_text)
+        flush_texts()
 
         output_image.parent.mkdir(parents=True, exist_ok=True)
         pix = page.get_pixmap(matrix=pymupdf.Matrix(2, 2), alpha=False)

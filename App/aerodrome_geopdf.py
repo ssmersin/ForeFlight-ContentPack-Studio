@@ -124,9 +124,13 @@ def _lonlat_to_xy(fit, lon: float, lat: float):
     return float(x), float(y)
 
 
-def arp_check(page: pymupdf.Page, fit: dict, roi: pymupdf.Rect) -> dict | None:
-    """'AERODROME ELEVATION' kutusundaki ARP koordinatini georef ile sayfaya yansitir ve oradaki
-    ARP simgesine (daire/capraz, ~6-16 pt) olan uzakligi olcer. Bagimsiz bir dogrulamadir."""
+ARP_WARN_KM = 25.0  # ARP, grid'e gore ROI'den bundan uzaktaysa UYARI (georef yine uretilir)
+
+
+def arp_check(page: pymupdf.Page, fit: dict, roi: pymupdf.Rect, symbol: bool = True) -> dict | None:
+    """ARP koordinati yalnizca REFERANSTIR; georef'e girmez, sonucu degistirmez.
+    Chartta ARP hassas isaretlenmedigi icin burada tersi olculur: grid'den hesaplanan georef'e gore
+    ARP nereye dusuyor? (ROI icinde mi, disindaysa kac km uzakta, varsa simgeye farki)."""
     for line in _collect_text_lines(page, page.rect):
         m = _ARP_RE.search(line["text"])
         if not m:
@@ -138,20 +142,30 @@ def arp_check(page: pymupdf.Page, fit: dict, roi: pymupdf.Rect) -> dict | None:
         if m.group(6).upper() == "W":
             lon = -lon
         px, py = _lonlat_to_xy(fit, lon, lat)
-        if not roi.contains(pymupdf.Point(px, py)):
-            return {"arp_xy": (px, py), "offset_pt": None, "offset_m": None, "note": "ARP ROI disinda"}
-        rm = page.rotation_matrix
-        best = None
-        for d in page.get_drawings():
-            r = pymupdf.Rect(d["rect"]) * rm
-            r.normalize()
-            if 5.0 <= r.width <= 18.0 and 5.0 <= r.height <= 18.0 and len(d.get("items", ())) >= 2:
-                cx, cy = (r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2
-                dist = math.hypot(cx - px, cy - py)
-                if dist <= 25.0 and (best is None or dist < best):
-                    best = dist
-        off_m = None if best is None else best * (fit["m_per_pt_x"] + fit["m_per_pt_y"]) / 2.0
-        return {"arp_xy": (px, py), "offset_pt": best, "offset_m": off_m, "note": "" if best is not None else "simge bulunamadi"}
+        mean_scale = (fit["m_per_pt_x"] + fit["m_per_pt_y"]) / 2.0
+        dx = max(roi.x0 - px, 0.0, px - roi.x1)
+        dy = max(roi.y0 - py, 0.0, py - roi.y1)
+        outside_km = math.hypot(dx, dy) * mean_scale / 1000.0
+        result = {"arp_xy": (px, py), "in_roi": outside_km == 0.0, "outside_km": outside_km,
+                  "offset_pt": None, "offset_m": None, "note": ""}
+        if outside_km > 0.0:
+            result["note"] = f"ARP grid'e gore ROI disinda ({outside_km:.1f} km)"
+            return result
+        if symbol:  # yalniz cizili aerodrome gridinde: ARP simgesine uzaklik (guvenilirlik gostergesi)
+            rm = page.rotation_matrix
+            best = None
+            for d in page.get_drawings():
+                r = pymupdf.Rect(d["rect"]) * rm
+                r.normalize()
+                if 5.0 <= r.width <= 18.0 and 5.0 <= r.height <= 18.0 and len(d.get("items", ())) >= 2:
+                    cx, cy = (r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2
+                    dist = math.hypot(cx - px, cy - py)
+                    if dist <= 25.0 and (best is None or dist < best):
+                        best = dist
+            result["offset_pt"] = best
+            result["offset_m"] = None if best is None else best * mean_scale
+            result["note"] = "" if best is not None else "ARP simgesi bulunamadi"
+        return result
     return None
 
 
@@ -247,8 +261,7 @@ def georeference_aerodrome_page(source_pdf: Path, roi_data: dict, output_pdf: Pa
             if fit["rms_pt"] > MAX_RMS_PT:
                 raise GeoreferenceError(
                     f"uydurma artigi yuksek: RMS {fit['rms_pt']:.1f} pt ({fit['rms_m']:.0f} m) > {MAX_RMS_PT} pt")
-            if method == "lines":
-                arp = arp_check(page, fit, roi)
+            arp = arp_check(page, fit, roi, symbol=(method == "lines"))
         except GeoreferenceError as exc:
             detail = f"LAT={n_lat} LONG={n_lon}, etiket={len(candidates['labels'])}"
             if method == "ticks":
@@ -258,10 +271,18 @@ def georeference_aerodrome_page(source_pdf: Path, roi_data: dict, output_pdf: Pa
         doc.close()
 
     def tick_marks(page, raw_point, draw_line, upright_text):
-        orange = (1.0, 0.55, 0.0)
+        """Bos (ici gorunur) yari saydam isaretler: turuncu = kullanilan tick, gri = kullanilmayan tick,
+        kirmizi daire = eslesmeyen etiket. Alttaki gercek tick isaretin icinden gorunur."""
+        orange, grey, red = (1.0, 0.55, 0.0), (0.45, 0.45, 0.45), (0.9, 0.0, 0.0)
         for x, y in candidates.get("tick_points", ()):
-            page.draw_rect(pymupdf.Rect(raw_point(x - 2.5, y - 2.5), raw_point(x + 2.5, y + 2.5)),
-                           color=orange, fill=orange, overlay=True)
+            page.draw_rect(pymupdf.Rect(raw_point(x - 3.5, y - 3.5), raw_point(x + 3.5, y + 3.5)),
+                           color=orange, fill=None, width=0.9, stroke_opacity=0.85, overlay=True)
+        for x, y in candidates.get("unused_ticks", ()):
+            page.draw_rect(pymupdf.Rect(raw_point(x - 3.5, y - 3.5), raw_point(x + 3.5, y + 3.5)),
+                           color=grey, fill=None, width=0.9, stroke_opacity=0.85, overlay=True)
+        for text, x, y in candidates.get("unmatched_labels", ()):
+            page.draw_circle(raw_point(x, y), 11, color=red, fill=None, width=1.0, stroke_opacity=0.85, overlay=True)
+            upright_text((x + 12, y + 3), f"? {text}", red)
 
     def make_annotate():
         magenta = (0.75, 0.0, 0.75)
@@ -269,18 +290,27 @@ def georeference_aerodrome_page(source_pdf: Path, roi_data: dict, output_pdf: Pa
         def annotate(page, raw_point, draw_line, upright_text):
             if method == "ticks":
                 tick_marks(page, raw_point, draw_line, upright_text)
+            arp_text = ""
             if fit is not None and arp and arp.get("arp_xy"):
                 ax, ay = arp["arp_xy"]
-                draw_line((ax - 9, ay), (ax + 9, ay), color=magenta, width=1.2, overlay=True)
-                draw_line((ax, ay - 9), (ax, ay + 9), color=magenta, width=1.2, overlay=True)
-                page.draw_circle(raw_point(ax, ay), 7, color=magenta, width=1.2, overlay=True)
-                upright_text((ax + 10, ay - 8), "ARP (hesaplanan)", magenta)
+                if 0 <= ax <= page.rect.width and 0 <= ay <= page.rect.height:
+                    draw_line((ax - 9, ay), (ax + 9, ay), color=magenta, width=1.2, overlay=True)
+                    draw_line((ax, ay - 9), (ax, ay + 9), color=magenta, width=1.2, overlay=True)
+                    page.draw_circle(raw_point(ax, ay), 7, color=magenta, width=1.2, overlay=True)
+                    upright_text((ax + 10, ay - 8), "ARP (grid'den hesaplanan, referans)", magenta)
+                if arp["outside_km"] > 0:
+                    arp_text = f" | ARP ROI DISINDA {arp['outside_km']:.0f} km (referans)"
+                elif arp.get("offset_m") is not None:
+                    arp_text = f" | ARP simge farki {arp['offset_m']:.0f} m (referans)"
+                else:
+                    arp_text = " | ARP ROI icinde (referans)"
             if fit is not None:
-                off = "-" if not arp or arp.get("offset_m") is None else f"{arp['offset_m']:.1f} m"
                 text = (f"GEOPDF[{method}] pts={len(points)} RMS={fit['rms_m']:.0f} m ({fit['rms_pt']:.2f} pt) "
-                        f"MAX={fit['max_m']:.0f} m | scale {fit['m_per_pt_x']:.2f}/{fit['m_per_pt_y']:.2f} m/pt"
-                        + (f" | ARP offset {off}" if method == "lines" else ""))
-                colour = magenta
+                        f"MAX={fit['max_m']:.0f} m | {fit['m_per_pt_x']:.1f}/{fit['m_per_pt_y']:.1f} m/pt" + arp_text)
+                corr = candidates.get("label_corrections") or []
+                if corr:
+                    text += " | " + "; ".join(corr)
+                colour = (0.85, 0.0, 0.0) if (arp and arp["outside_km"] > ARP_WARN_KM) else magenta
             else:
                 text = f"GEOREF YOK[{method}]: {failure}"
                 colour = (0.85, 0.0, 0.0)
@@ -297,14 +327,27 @@ def georeference_aerodrome_page(source_pdf: Path, roi_data: dict, output_pdf: Pa
         err = GeoreferenceError(str(failure))
         err.report = report
         raise err
+    review_reason = None
+    if arp and arp["outside_km"] > ARP_WARN_KM:
+        # georef gridden uretildi ama ARP ile celisiyor: GeoPDF YAZILMAZ, sayfa yalniz kontrol klasorune gider
+        review_reason = (f"ARP grid'e gore ROI'den {arp['outside_km']:.0f} km uzakta; grid etiketleri veya ARP "
+                         f"tutarsiz olabilir (georef grid'den hesaplandi, ARP hesaba katilmadi)")
+    if review_reason is not None:
+        report.update({"review_reason": review_reason, "rms_m": fit["rms_m"], "rms_pt": fit["rms_pt"],
+                       "max_m": fit["max_m"], "m_per_pt_x": fit["m_per_pt_x"], "m_per_pt_y": fit["m_per_pt_y"],
+                       "arp_offset_m": None, "arp_outside_km": arp["outside_km"], "arp_note": arp["note"],
+                       "notes": list(candidates.get("label_corrections", []))})
+        return report
     info = write_geopdf(source_pdf, output_pdf, fit)
     report.update({
         "rms_m": fit["rms_m"], "max_m": fit["max_m"], "rms_pt": fit["rms_pt"],
         "m_per_pt_x": fit["m_per_pt_x"], "m_per_pt_y": fit["m_per_pt_y"],
         "corners_lat_lon": info["corners_lat_lon"],
         "arp_offset_m": None if not arp else arp["offset_m"],
+        "arp_outside_km": None if not arp else arp["outside_km"],
         "arp_note": "" if not arp else arp["note"],
     })
+    report["notes"] = list(candidates.get("label_corrections", []))
     return report
 
 
@@ -393,7 +436,7 @@ def run_geopdf_stage(input_dir: Path, output_dir: Path, charts: Iterable[object]
                 diag = None if diagnostic_dir is None else diagnostic_dir / f"{Path(filename).stem}_geopdf-diagnostic.png"
                 rep = georeference_aerodrome_page(
                     source, {"x0": roi.x0, "y0": roi.y0, "x1": roi.x1, "y1": roi.y1}, target, diag, method)
-                rep["status"] = "OK"
+                rep["status"] = f"REVIEW: {rep['review_reason']}" if rep.get("review_reason") else "OK"
             except GeoreferenceError as exc:
                 rep = {**getattr(exc, "report", {"method": method}), "status": f"SKIPPED: {exc}"}
             except Exception as exc:  # tek dosya hatasi toplu islemi durdurmasin
@@ -401,7 +444,7 @@ def run_geopdf_stage(input_dir: Path, output_dir: Path, charts: Iterable[object]
         if rep["status"] == "OK":
             review_target.unlink(missing_ok=True)      # onceki calistirmadan kalan kontrol kopyasi
         else:
-            target.unlink(missing_ok=True)             # onceki calistirmadan kalan eski GeoPDF
+            target.unlink(missing_ok=True)             # bir sayfa YALNIZ BIR klasorde olur: eski GeoPDF silinir
             review_dir.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, review_target)        # kaynak 01-Rotation'da kalir, kopya kontrole gider
         results.append((filename, rep))
@@ -410,7 +453,8 @@ def run_geopdf_stage(input_dir: Path, output_dir: Path, charts: Iterable[object]
         writer = csv.writer(stream)
         writer.writerow(("filename", "method", "status", "lat_lines", "long_lines", "calculated", "calc_step",
                          "control_points", "rms_m", "rms_pt", "max_m", "m_per_pt_x", "m_per_pt_y",
-                         "arp_offset_m", "arp_note", "LL_lat_lon", "UL_lat_lon", "UR_lat_lon", "LR_lat_lon"))
+                         "arp_symbol_offset_m", "arp_outside_roi_km", "arp_note", "notes",
+                         "LL_lat_lon", "UL_lat_lon", "UR_lat_lon", "LR_lat_lon"))
         for filename, rep in results:
             corners = rep.get("corners_lat_lon") or [("", "")] * 4
             writer.writerow([
@@ -423,7 +467,8 @@ def run_geopdf_stage(input_dir: Path, output_dir: Path, charts: Iterable[object]
                 f"{rep['m_per_pt_x']:.3f}" if "m_per_pt_x" in rep else "",
                 f"{rep['m_per_pt_y']:.3f}" if "m_per_pt_y" in rep else "",
                 f"{rep['arp_offset_m']:.1f}" if rep.get("arp_offset_m") is not None else "",
-                rep.get("arp_note", ""),
+                f"{rep['arp_outside_km']:.1f}" if rep.get("arp_outside_km") is not None else "",
+                rep.get("arp_note", ""), " | ".join(rep.get("notes", [])),
                 *[f"{c[0]:.7f},{c[1]:.7f}" if c[0] != "" else "" for c in corners],
             ])
     return results

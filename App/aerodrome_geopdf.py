@@ -408,7 +408,7 @@ def _georef_method(procedure: str, category: str) -> str | None:
 
 def run_geopdf_stage(input_dir: Path, output_dir: Path, charts: Iterable[object] | None = None,
                      manifest_path: Path | None = None, diagnostic_dir: Path | None = None,
-                     review_dir: Path | None = None):
+                     review_dir: Path | None = None, manifest_output_path: Path | None = None):
     """input_dir  : donmus (north-up) PDF'ler, orn. HEDEF/01-Rotation
     output_dir : basarili GeoPDF'ler, orn. HEDEF/02-GeoPDF
     review_dir : georef kurulamayanlarin kopyasi, varsayilan HEDEF/02-Georef-Kontrol
@@ -465,7 +465,9 @@ def run_geopdf_stage(input_dir: Path, output_dir: Path, charts: Iterable[object]
             shutil.copy2(source, review_target)        # kaynak 01-Rotation'da kalir, kopya kontrole gider
         results.append((filename, rep))
 
-    with (output_dir / "geopdf_manifest.csv").open("w", newline="", encoding="utf-8-sig") as stream:
+    csv_path = manifest_output_path or (output_dir / "geopdf_manifest.csv")
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    with csv_path.open("w", newline="", encoding="utf-8-sig") as stream:
         writer = csv.writer(stream)
         writer.writerow(("filename", "method", "status", "lat_lines", "long_lines", "calculated", "calc_step",
                          "control_points", "rms_m", "rms_pt", "max_m", "m_per_pt_x", "m_per_pt_y",

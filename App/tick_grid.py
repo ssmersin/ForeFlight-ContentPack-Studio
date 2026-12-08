@@ -6,7 +6,8 @@ import re
 import pymupdf
 
 from aerodrome_grid_diagnostic import _calculated_complement, _format_coordinate
-from orientation_turn import _collect_text_lines
+from flip_text import collect_text_lines as _collect_text_lines  # tek kaynak: orientation_turn'e bagimli degil
+from flip_text import collect_text_words, font_report
 
 # ---------------------------------------------------------------------------
 # Tick tabanli grid tespiti (Approach / Radar Minimum Altitudes)
@@ -200,18 +201,114 @@ def _parse_labels(page: pymupdf.Page, roi: pymupdf.Rect) -> list[dict]:
             continue
         if found:
             continue
-        # harfsiz: satir yalniz etiketlerden olusur ("40-20" veya birlesik "32-20 32-30")
-        tokens = list(_DASH_TOKEN_RE.finditer(text))
-        if not tokens or _DASH_TOKEN_RE.sub("", text).strip():
+    # harfsiz tire bicimi (40-20, 32-30): KELIME duzeyinde, gercek konumla (birlesik satirlar ve etiket+baska metin dahil)
+    for w in collect_text_words(page, area):
+        m = _DASH_TOKEN_RE.fullmatch(w["text"])
+        if not m:
             continue
-        extent = abs(dx) * rect.width + abs(dy) * rect.height   # okuma yonundeki uzunluk
-        for m in tokens:
-            t = ((m.start() + m.end()) / 2) / max(len(text), 1) - 0.5   # satir icindeki konum (-0.5..0.5)
-            entry = _label_entry(m.group(0), m.group(1), m.group(2), m.group(3), None,
-                                 cx + dx * t * extent, cy + dy * t * extent)
-            if entry:
-                labels.append(entry)
-    return labels
+        r = w["rect"]
+        entry = _label_entry(w["text"], m.group(1), m.group(2), m.group(3), None, (r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2)
+        if entry:
+            labels.append(entry)
+    return _filter_label_candidates(labels, roi)
+
+
+def _filter_label_candidates(labels: list[dict], roi: pymupdf.Rect) -> list[dict]:
+    """Koordinat olmayan 'DD-MM' benzeri metinleri (chart numarasi: 16-12, 6-16...) ele.
+      1) Sayfada harfli etiketler (39° N, 38° E) varsa tire bicimi koordinat sayilmaz.
+      2) Tire bicimi etiketler kenara yapisiktir (<= 30 pt); chart numarasi ROI'den uzakta durur.
+      3) Ayni metin sayfanin iki ucunda (ust+alt) tekrar ediyorsa chart numarasidir."""
+    def edge_distance(l):
+        return min(abs(l["x"] - roi.x0), abs(l["x"] - roi.x1), abs(l["y"] - roi.y0), abs(l["y"] - roi.y1))
+    # Bicim baskinligi YALNIZ kenara yakin etiketlerle olculur: IAF kutusu gibi ic bolgedeki harfli koordinatlar
+    # (ör. "37° 33.59' N") tire bicimli gercek etiketleri silmemeli.
+    hem_near = sum(1 for l in labels if l["hemisphere"] and edge_distance(l) <= _LABEL_EDGE_MAX)
+    dash_near = sum(1 for l in labels if not l["hemisphere"] and edge_distance(l) <= 30.0)
+    if hem_near >= 2 and hem_near >= dash_near:
+        labels = [l for l in labels if l["hemisphere"]]
+    labels = [l for l in labels if edge_distance(l) <= _LABEL_EDGE_MAX and (l["hemisphere"] or edge_distance(l) <= 30.0)]
+    by_text: dict[str, list[dict]] = {}
+    for l in labels:
+        by_text.setdefault(l["text"], []).append(l)
+    drop = set()
+    for text, items in by_text.items():
+        if len(items) >= 2 and max(math.hypot(a["x"] - b["x"], a["y"] - b["y"]) for a in items for b in items) > 200.0:
+            drop.update(id(i) for i in items)
+    return [l for l in labels if id(l) not in drop]
+
+
+def _axis_preferences(labels: list[dict], roi: pymupdf.Rect) -> dict[int, str]:
+    """Koseye yakin (hem LAT hem LONG olabilecek) etiketlerin eksenini COKLU KANITLA coz:
+      1) DEGER AILESI: konumu tek anlamli etiketlerden her eksenin medyan degerini bul; koseli etiket hangi
+         eksenin degerine <= 1 derece yakin ve digerine uzaksa o eksendendir (32-00, 37-xx / 38-xx etiketleri arasinda).
+      2) HIZALAMA: LONG etiketleri ayni satirda, LAT etiketleri ayni sutundadir (+-3.5 pt)."""
+    def feasible(l):
+        out = set()
+        if min(abs(l["x"] - roi.x0), abs(l["x"] - roi.x1)) <= _LABEL_EDGE_MAX:
+            out.add("LAT")
+        if min(abs(l["y"] - roi.y0), abs(l["y"] - roi.y1)) <= _LABEL_EDGE_MAX:
+            out.add("LONG")
+        return out
+    sure = {"LAT": [], "LONG": []}
+    for l in labels:
+        f = feasible(l)
+        if len(f) == 1:
+            sure[next(iter(f))].append(l)
+    def median(vals):
+        vals = sorted(vals)
+        return vals[len(vals) // 2] if vals else None
+    med_val = {ax: median([l["abs_value"] for l in sure[ax]]) for ax in sure}
+    row_y = median([l["y"] for l in sure["LONG"]])
+    col_x = median([l["x"] for l in sure["LAT"]])
+    prefs: dict[int, str] = {}
+    for i, l in enumerate(labels):
+        if feasible(l) != {"LAT", "LONG"}:
+            continue
+        pick = None
+        dist = {ax: (abs(l["abs_value"] - med_val[ax]) if med_val[ax] is not None else None) for ax in sure}
+        near = [ax for ax in sure if dist[ax] is not None and dist[ax] <= 1.0]
+        if len(near) == 1:
+            pick = near[0]
+        if pick is None and row_y is not None and col_x is not None:
+            on_row, on_col = abs(l["y"] - row_y) <= 3.5, abs(l["x"] - col_x) <= 3.5
+            if on_row and not on_col:
+                pick = "LONG"
+            elif on_col and not on_row:
+                pick = "LAT"
+        if pick:
+            prefs[i] = pick
+    return prefs
+
+
+def _unparsed_near_ticks(page: pymupdf.Page, roi: pymupdf.Rect, ticks: dict[str, list[float]], labels: list[dict]) -> list[str]:
+    """Tick'e en yakin, rakam iceren ama koordinat etiketi olarak OKUNAMAYAN kisa kelimeler (yakindan uzaga).
+    Ham kodu cozulmus metinden farkliysa 'metin[ham=...]' yazilir (bozuk font cozumunun belirtisi: '!3700').
+    Basarisizlik mesajina ve CSV'ye yazilir; boylece sorunun nedeni tek bakista gorulur."""
+    margin = _LABEL_EDGE_MAX + 5.0
+    area = pymupdf.Rect(roi.x0 - margin, roi.y0 - margin, roi.x1 + margin, roi.y1 + margin) & page.rect
+    edge_pos = {"L": roi.x0, "R": roi.x1, "T": roi.y0, "B": roi.y1}
+    parsed = {(l["text"], round(l["x"]), round(l["y"])) for l in labels}
+    scored: list[tuple[float, str]] = []
+    for w in collect_text_words(page, area):
+        text, r = w["text"], w["rect"]
+        cx, cy = (r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2
+        if len(text) > 10 or not any(ch.isdigit() for ch in text) and not any(ord(ch) < 32 for ch in w["raw"]):
+            continue
+        if (text, round(cx), round(cy)) in parsed:
+            continue
+        best = None
+        for e, tick_list in ticks.items():
+            if abs((cx if e in ("L", "R") else cy) - edge_pos[e]) > _LABEL_EDGE_MAX:
+                continue
+            for tick in tick_list:
+                gap = abs(tick - (cy if e in ("L", "R") else cx))
+                if gap <= _LABEL_TICK_TOL and (best is None or gap < best):
+                    best = gap
+        if best is not None:
+            shown = text if text == w["raw"] else f"{text}[ham={w['raw']!r}]"
+            scored.append((best, shown))
+    scored.sort()
+    return [s for _g, s in scored[:10]]
 
 
 def _nearest(values: list[float], target: float, tolerance: float):
@@ -273,6 +370,8 @@ def detect_tick_grid_candidates(page: pymupdf.Page, roi: pymupdf.Rect) -> dict:
     edge_pos = {"L": roi.x0, "R": roi.x1, "T": roi.y0, "B": roi.y1}
     opposite = {"L": "R", "R": "L", "T": "B", "B": "T"}
 
+    prefs = _axis_preferences(labels, roi)
+
     # --- aday uret: (maliyet, etiket, eksen, kenar, tick) ---
     candidates = []
     for i, lab in enumerate(labels):
@@ -286,6 +385,8 @@ def detect_tick_grid_candidates(page: pymupdf.Page, roi: pymupdf.Rect) -> dict:
             # harfli etiket harfi ile celisen eksende (ters basilmis chart) hafif ceza ile yine aday olur;
             # yatay tick = LAT, dikey tick = LONG kurali konuma gore belirler
             penalty = 5.0 if (lab["letter_axis"] and lab["letter_axis"] != axis) else 0.0
+            if prefs.get(i) and prefs[i] != axis:
+                penalty += 20.0   # koseli etiketin ailesi/hizasi bu ekseni gostermiyor
             line_length = (roi.x1 - roi.x0) if axis == "LAT" else (roi.y1 - roi.y0)
             for tick in ticks[edge]:
                 gap = abs(tick - along)
@@ -388,6 +489,8 @@ def detect_tick_grid_candidates(page: pymupdf.Page, roi: pymupdf.Rect) -> dict:
         "calculation": calculation, "roi": roi,
         "method": "ticks", "tick_points": tick_points,
         "unused_ticks": unused_ticks, "unmatched_labels": unmatched_labels, "label_corrections": corrections,
+        "unparsed_near_ticks": _unparsed_near_ticks(page, roi, ticks, labels),
+        "font_risks": [r["font"] for r in font_report(page) if r["risk"]],
         "tick_mode": "two-edge" if modes == {"two-edge"} else ("/".join(sorted(modes)) if modes else ""),
         "ticks_found": {k: len(v) for k, v in ticks.items()},
     }

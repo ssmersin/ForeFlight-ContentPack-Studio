@@ -13,6 +13,13 @@ import numpy as np
 import pymupdf
 
 from planview_roi import PlanviewRoi
+from flip_text import (  # metin cozucu tek kaynak: flip_text.py
+    collect_text_lines as _collect_text_lines,
+    differences_map as _differences_map,
+    font_decoders as _font_decoders,
+    span_text as _span_text,
+)
+
 
 # --------------------------------------------------------------------------
 # Kural (kullanici tanimi):
@@ -107,106 +114,6 @@ def _pt_seg_dist(px, py, x0, y0, x1, y1) -> float:
 
 
 # ------------------------------------------------------------------ metin
-def _differences_map(doc: pymupdf.Document, font_xref: int) -> dict[int, str]:
-    """Font /Encoding /Differences -> {kod: karakter}. FLIP PDF'lerinde yazilar ToUnicode'suz,
-    glyph adlari 'MT78' gibi (MT + cp1252 kodu) oldugu icin metin bozuk gelir; buradan cozulur."""
-    try:
-        kind, val = doc.xref_get_key(font_xref, "Encoding")
-        if kind == "xref":
-            val = doc.xref_object(int(val.split()[0]))
-        elif kind != "dict":
-            return {}
-        m = re.search(r"/Differences\s*\[(.*?)\]", val, re.S)
-        if not m:
-            return {}
-        out: dict[int, str] = {}
-        code = 0
-        for tok in re.findall(r"/[^\s/\[\]]+|\d+", m.group(1)):
-            if tok.startswith("/"):
-                name = tok[1:]
-                ch = ""
-                mt = re.fullmatch(r"MT(\d{1,3})", name)
-                if mt and int(mt.group(1)) < 256:
-                    try:
-                        ch = bytes([int(mt.group(1))]).decode("cp1252")
-                    except Exception:
-                        ch = ""
-                else:
-                    try:
-                        from fontTools.agl import toUnicode
-                        ch = toUnicode(name) or ""
-                    except Exception:
-                        ch = ""
-                if ch:
-                    out[code] = ch
-                code += 1
-            else:
-                code = int(tok)
-        return out
-    except Exception:
-        return {}
-
-
-def _font_decoders(page: pymupdf.Page) -> dict[str, dict]:
-    """Yazi tipi adi -> {"map": {kod: karakter}, "always": bool}.
-    "always": fontta /ToUnicode YOKSA PyMuPDF karakterleri ham glyph KODU olarak verir; bu kodlar yazdirilabilir
-    aralikta (orn. '!3700' = '28-00') olsa bile Differences ile cozulmelidir. ToUnicode varsa metin zaten
-    dogrudur ve kodla esleme yanlis sonuc verir -> yalniz kontrol karakteri gorulurse cozulur."""
-    doc = page.parent
-    dec: dict[str, dict] = {}
-    for f in page.get_fonts(full=True):
-        name = str(f[3]).split("+")[-1]
-        mp = _differences_map(doc, f[0])
-        if not mp:
-            continue
-        try:
-            no_unicode_map = doc.xref_get_key(f[0], "ToUnicode")[0] in ("null", "")
-        except Exception:
-            no_unicode_map = False
-        entry = dec.setdefault(name, {"map": {}, "always": False})
-        entry["map"].update(mp)
-        entry["always"] = entry["always"] or no_unicode_map
-    return dec
-
-
-def _span_text(span: dict, decoders: dict[str, dict]) -> str:
-    chars = [c["c"] for c in span.get("chars", [])]
-    entry = decoders.get(str(span.get("font", "")).split("+")[-1])
-    if entry and (entry["always"] or any(ord(c) < 32 for c in chars)):
-        mp = entry["map"]
-        return "".join(mp.get(ord(c), c) for c in chars)
-    return "".join(chars)
-
-
-def _collect_text_lines(page: pymupdf.Page, roi_rect: pymupdf.Rect) -> list[dict]:
-    rm = page.rotation_matrix  # PyMuPDF metni dondurulmemis uzayda verir -> gorunen uzaya cevir
-    decoders = _font_decoders(page)
-    out: list[dict] = []
-    for block in page.get_text("rawdict").get("blocks", []):
-        if block.get("type") != 0:
-            continue
-        for line in block.get("lines", []):
-            text = "".join(_span_text(s, decoders) for s in line.get("spans", [])).strip()
-            if not text:
-                continue
-            rect = pymupdf.Rect(line["bbox"]) * rm
-            rect.normalize()
-            c = pymupdf.Point((rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2)
-            if not roi_rect.contains(c):
-                continue
-            dx, dy = line.get("dir", (1.0, 0.0))
-            dx, dy = _vec_through(rm, float(dx), float(dy))
-            out.append({
-                "rect": rect,
-                "text": " ".join(text.split()),
-                "nchars": len("".join(text.split())),
-                "dir": (dx, dy),
-                # yazinin "yukari" vektoru (okuma yonunun 90° CCW'si)
-                "up": (dy, -dx),
-            })
-    return out
-
-
 def _parse_var_value(text: str) -> Optional[float]:
     m = DEG_RE.search(text)
     if not m:

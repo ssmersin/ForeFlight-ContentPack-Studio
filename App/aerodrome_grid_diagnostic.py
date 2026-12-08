@@ -9,7 +9,7 @@ from typing import Iterable
 import pymupdf
 
 # Reuse the FLIP custom-font decoder already used by the orientation stage.
-from orientation_turn import _collect_text_lines
+from flip_text import collect_text_lines as _collect_text_lines  # tek kaynak: orientation_turn'e bagimli degil
 
 
 # Supports both decimal minutes (40° 19.09' N) and DMS
@@ -35,8 +35,9 @@ def _expanded_roi(roi: pymupdf.Rect, page: pymupdf.Page) -> pymupdf.Rect:
 
 
 LINE_OPACITY = 0.45   # teshis cizgileri yari saydam (alttaki gercek cizgi/tick gorunsun)
-TEXT_OPACITY = 1.0
-TEXT_SIZE = 9.0       # aciklama yazilari (beyaz dolgulu kutu icinde, cizgilerin onunde)
+CAPTION_OPACITY = 1.0
+CAPTION_SIZE = 7.0    # cizgi/ARP basliklari: kucuk
+NOTE_SIZE = 9.0       # ust/alt NOTLAR: buyuk, beyaz dolgulu kutu icinde, cizgilerin onunde
 _MAX_TILT = math.tan(math.radians(5.0))  # izgara cizgileri sayfaya gore hafif egik olabilir (yakinsama / 90°'ye yuvarlama)
 
 
@@ -380,13 +381,18 @@ def save_grid_diagnostic(source_pdf: Path, output_image: Path, roi_data: dict, a
         def caption_at(item, axis, k=0):
             p1, p2 = extend(item, axis)
             # boylam basliklari birbirine yakinsa iki sira halinde (k cift/tek) dizilir
-            return (5.0, max(12.0, p1[1] - 4.0)) if axis == "LAT" else (p1[0] + 3.0, 25.0 + (k % 2) * 12.5)
+            return (5.0, max(10.0, p1[1] - 4.0))
 
-        pending: list[tuple[tuple[float, float], str, tuple, float]] = []
+        pending: list[dict] = []
 
-        def upright_text(point, text, color, size=TEXT_SIZE):
-            """Yaziyi siraya al; tum cizgiler cizildikten SONRA beyaz dolgulu kutuyla one cizilir."""
-            pending.append((point, text, color, size))
+        def upright_text(point, text, color, size=CAPTION_SIZE, boxed=False, frame=None):
+            """Yatay yazi. boxed=True: beyaz dolgulu (istege bagli cerceveli) kutu icinde, cizgilerin onunde."""
+            pending.append({"kind": "h", "point": point, "text": text, "color": color,
+                            "size": size, "boxed": boxed, "frame": frame})
+
+        def vertical_text(point, text, color, size=CAPTION_SIZE):
+            """Dikey (alttan uste okunan) yazi: LONG cizgisine paralel; nokta = yazinin baslangic (alt) noktasi."""
+            pending.append({"kind": "v", "point": point, "text": text, "color": color, "size": size})
 
         def flush_texts():
             def wrap(text, size, limit):
@@ -402,7 +408,16 @@ def save_grid_diagnostic(source_pdf: Path, output_image: Path, roi_data: dict, a
                     lines_.append(cur)
                 return lines_
 
-            for (x, y), text, color, size in pending:
+            for item in pending:
+                (x, y), text, color, size = item["point"], item["text"], item["color"], item["size"]
+                if item["kind"] == "v":
+                    page.insert_text(raw_point(x, y), text, fontsize=size, color=color,
+                                     rotate=(page.rotation + 90) % 360, overlay=True, fill_opacity=CAPTION_OPACITY)
+                    continue
+                if not item["boxed"]:
+                    page.insert_text(raw_point(x, y), text, fontsize=size, color=color,
+                                     rotate=(page.rotation % 360), overlay=True, fill_opacity=CAPTION_OPACITY)
+                    continue
                 rows = wrap(text, size, width - 10.0)
                 step = size + 3.0
                 bottom_up = y > height * 0.5
@@ -413,16 +428,26 @@ def save_grid_diagnostic(source_pdf: Path, output_image: Path, roi_data: dict, a
                     rx = min(max(x, 3.0), max(3.0, width - tw - 3.0))
                     box = pymupdf.Rect(raw_point(rx - 2.0, ry - 0.85 * size - 1.0), raw_point(rx + tw + 2.0, ry + 0.28 * size + 1.0))
                     box.normalize()
-                    page.draw_rect(box, color=None, fill=(1, 1, 1), fill_opacity=0.9, overlay=True)
+                    page.draw_rect(box, color=item["frame"], fill=(1, 1, 1), width=1.0, fill_opacity=0.92, overlay=True)
                     page.insert_text(raw_point(rx, ry), row, fontsize=size, color=color,
-                                     rotate=(page.rotation % 360), overlay=True, fill_opacity=TEXT_OPACITY)
+                                     rotate=(page.rotation % 360), overlay=True, fill_opacity=1.0)
+
+        def long_caption(item, color):
+            """LONG basligi: cizgiye paralel (dikey), sayfa ustunde cizginin soluna yazilir."""
+            p1, p2 = extend(item, "LONG")
+            y0 = 42.0
+            x_at = p1[0] + (p2[0] - p1[0]) * (y0 / height)
+            vertical_text((x_at - 2.0, y0), item[3], color)
 
         # Confirmed grid lines: red LAT, blue LONG. Each is extended to page edges.
         for axis, color in (("LAT", (1, 0, 0)), ("LONG", (0, 0.25, 1))):
             for k, item in enumerate(candidates[axis]):
                 p1, p2 = extend(item, axis)
                 draw_line(p1, p2, color=color, width=1.0, overlay=True)
-                upright_text(caption_at(item, axis, k), item[3], color)
+                if axis == "LAT":
+                    upright_text(caption_at(item, axis, k), item[3], color)
+                else:
+                    long_caption(item, color)
 
         # Calculated grid lines: green, with extrapolated DMS coordinate values.
         green = (0.1, 0.65, 0.1)
@@ -431,7 +456,10 @@ def save_grid_diagnostic(source_pdf: Path, output_image: Path, roi_data: dict, a
             p1, p2 = extend(item, axis)
             half = candidates["calculation"].get("step") == "half"
             draw_line(p1, p2, color=green, width=1.1, overlay=True, dashes="[5 3] 0" if half else None)
-            upright_text(caption_at(item, axis, k), item[3], green)
+            if axis == "LAT":
+                upright_text(caption_at(item, axis, k), item[3], green)
+            else:
+                long_caption(item, green)
 
         calc = candidates["calculation"]
         if calc is None:
@@ -444,7 +472,7 @@ def save_grid_diagnostic(source_pdf: Path, output_image: Path, roi_data: dict, a
             out = ", ".join(f"{pos:+.0f}pt" for pos, _cap in calc["outside"])
             note = (f"GRID LAT={len(candidates['LAT'])} LONG={len(candidates['LONG'])} | CALC {calc['axis']}: "
                     f"none fits the page (next lines at {out})")
-        upright_text((6.0, 12.0), note, (0.55, 0.0, 0.55))
+        upright_text((6.0, 12.0), note, (0.55, 0.0, 0.55), size=NOTE_SIZE, boxed=True)   # ust not: buyuk, beyaz kutulu
 
         if annotate is not None:  # ek isaretler (ör. GeoPDF'de ARP noktasi); gorunen sayfa uzayinda cagrilir
             annotate(page, raw_point, draw_line, upright_text)

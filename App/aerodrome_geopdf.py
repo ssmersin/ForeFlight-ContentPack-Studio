@@ -14,7 +14,7 @@ import pymupdf
 # Grid tespiti / hesaplanan (calculated) cizgiler ayni modulden gelir.
 from aerodrome_grid_diagnostic import detect_page_grid_candidates, save_grid_diagnostic
 from tick_grid import detect_tick_grid_candidates
-from orientation_turn import _collect_text_lines
+from flip_text import collect_text_lines as _collect_text_lines  # tek kaynak: orientation_turn'e bagimli degil
 
 # ---------------------------------------------------------------------------
 # Aerodrome Diagram -> GeoPDF (ISO 32000 /VP + /Measure /GEO, WGS84)
@@ -96,7 +96,15 @@ def fit_affine(points):
     m_per_pt_x = math.hypot(lon_coef[0] * _M_PER_DEG_LAT * cos_lat, lat_coef[0] * _M_PER_DEG_LAT)
     m_per_pt_y = math.hypot(lon_coef[1] * _M_PER_DEG_LAT * cos_lat, lat_coef[1] * _M_PER_DEG_LAT)
     mean_scale = (m_per_pt_x + m_per_pt_y) / 2.0
+    bilinear_rms_pt = None
+    if len(points) >= 5:  # yelpaze (yakinsayan meridyen) tipi grid: cift dogrusal model afin degilligi gosterir
+        B = np.column_stack([np.ones(len(pts)), pts[:, 0], pts[:, 1], pts[:, 0] * pts[:, 1]])
+        bl, *_ = np.linalg.lstsq(B, lat, rcond=None)
+        bo, *_ = np.linalg.lstsq(B, lon, rcond=None)
+        e = np.hypot((B @ bl - lat) * _M_PER_DEG_LAT, (B @ bo - lon) * _M_PER_DEG_LAT * cos_lat)
+        bilinear_rms_pt = float(np.sqrt(np.mean(e ** 2))) / mean_scale
     return {
+        "bilinear_rms_pt": bilinear_rms_pt,
         "lon_coef": lon_coef, "lat_coef": lat_coef,
         "rms_m": float(np.sqrt(np.mean(err_m ** 2))), "max_m": float(err_m.max()),
         "rms_pt": float(np.sqrt(np.mean(err_m ** 2))) / mean_scale, "max_pt": float(err_m.max()) / mean_scale,
@@ -146,7 +154,7 @@ def arp_check(page: pymupdf.Page, fit: dict, roi: pymupdf.Rect, symbol: bool = T
         dx = max(roi.x0 - px, 0.0, px - roi.x1)
         dy = max(roi.y0 - py, 0.0, py - roi.y1)
         outside_km = math.hypot(dx, dy) * mean_scale / 1000.0
-        result = {"arp_xy": (px, py), "in_roi": outside_km == 0.0, "outside_km": outside_km,
+        result = {"arp_text": m.group(0).strip(), "arp_xy": (px, py), "in_roi": outside_km == 0.0, "outside_km": outside_km,
                   "offset_pt": None, "offset_m": None, "note": ""}
         if outside_km > 0.0:
             result["note"] = f"ARP grid'e gore ROI disinda ({outside_km:.1f} km)"
@@ -259,13 +267,21 @@ def georeference_aerodrome_page(source_pdf: Path, roi_data: dict, output_pdf: Pa
         try:
             fit = fit_affine(points)
             if fit["rms_pt"] > MAX_RMS_PT:
+                hint = ""
+                if fit.get("bilinear_rms_pt") is not None and fit["bilinear_rms_pt"] <= 0.25 * fit["rms_pt"]:
+                    hint = (f"; cift dogrusal model {fit['bilinear_rms_pt']:.2f} pt -> grid yelpaze/egrisel, "
+                            f"afin degil (projeksiyon duyarli model gerekir)")
                 raise GeoreferenceError(
-                    f"uydurma artigi yuksek: RMS {fit['rms_pt']:.1f} pt ({fit['rms_m']:.0f} m) > {MAX_RMS_PT} pt")
+                    f"uydurma artigi yuksek: RMS {fit['rms_pt']:.1f} pt ({fit['rms_m']:.0f} m) > {MAX_RMS_PT} pt{hint}")
             arp = arp_check(page, fit, roi, symbol=(method == "lines"))
         except GeoreferenceError as exc:
             detail = f"LAT={n_lat} LONG={n_lon}, etiket={len(candidates['labels'])}"
             if method == "ticks":
                 detail += f", tick L/R/T/B={'/'.join(str(candidates['ticks_found'][k]) for k in 'LRTB')}"
+                if candidates.get("unparsed_near_ticks"):
+                    detail += f", tick yaninda OKUNAMAYAN metin={candidates['unparsed_near_ticks']} (font cozumu? python flip_text.py <pdf>)"
+                if candidates.get("font_risks"):
+                    detail += f", ToUnicode'suz+tablosuz font={candidates['font_risks']}"
             failure = GeoreferenceError(f"{exc} [{detail}]")
     finally:
         doc.close()
@@ -282,7 +298,7 @@ def georeference_aerodrome_page(source_pdf: Path, roi_data: dict, output_pdf: Pa
                            color=grey, fill=None, width=0.9, stroke_opacity=0.85, overlay=True)
         for text, x, y in candidates.get("unmatched_labels", ()):
             page.draw_circle(raw_point(x, y), 11, color=red, fill=None, width=1.0, stroke_opacity=0.85, overlay=True)
-            upright_text((x + 12, y + 3), f"? {text}", red)
+            upright_text((x + 12, y + 3), f"? {text}", red, size=7.0)
 
     def make_annotate():
         magenta = (0.75, 0.0, 0.75)
@@ -291,20 +307,20 @@ def georeference_aerodrome_page(source_pdf: Path, roi_data: dict, output_pdf: Pa
             if method == "ticks":
                 tick_marks(page, raw_point, draw_line, upright_text)
             arp_text = ""
-            if fit is not None and arp and arp.get("arp_xy"):
+            if fit is not None and failure is None and arp and arp.get("arp_xy"):
                 ax, ay = arp["arp_xy"]
                 if 0 <= ax <= page.rect.width and 0 <= ay <= page.rect.height:
                     draw_line((ax - 9, ay), (ax + 9, ay), color=magenta, width=1.2, overlay=True)
                     draw_line((ax, ay - 9), (ax, ay + 9), color=magenta, width=1.2, overlay=True)
                     page.draw_circle(raw_point(ax, ay), 7, color=magenta, width=1.2, overlay=True)
-                    upright_text((ax + 10, ay - 8), "ARP (grid'den hesaplanan, referans)", magenta)
+                    upright_text((ax + 10, ay - 8), f"ARP: {arp['arp_text']}", magenta, size=7.0, boxed=True, frame=magenta)
                 if arp["outside_km"] > 0:
                     arp_text = f" | ARP ROI DISINDA {arp['outside_km']:.0f} km (referans)"
                 elif arp.get("offset_m") is not None:
                     arp_text = f" | ARP simge farki {arp['offset_m']:.0f} m (referans)"
                 else:
                     arp_text = " | ARP ROI icinde (referans)"
-            if fit is not None:
+            if fit is not None and failure is None:
                 text = (f"GEOPDF[{method}] pts={len(points)} RMS={fit['rms_m']:.0f} m ({fit['rms_pt']:.2f} pt) "
                         f"MAX={fit['max_m']:.0f} m | {fit['m_per_pt_x']:.1f}/{fit['m_per_pt_y']:.1f} m/pt" + arp_text)
                 corr = candidates.get("label_corrections") or []
@@ -314,7 +330,7 @@ def georeference_aerodrome_page(source_pdf: Path, roi_data: dict, output_pdf: Pa
             else:
                 text = f"GEOREF YOK[{method}]: {failure}"
                 colour = (0.85, 0.0, 0.0)
-            upright_text((6.0, float(page.rect.height) - 5.0), text, colour)
+            upright_text((6.0, float(page.rect.height) - 5.0), text, colour, size=9.0, boxed=True)   # alt not: buyuk, beyaz kutulu
         return annotate
 
     if diagnostic_path is not None:

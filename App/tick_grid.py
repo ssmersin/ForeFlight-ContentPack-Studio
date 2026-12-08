@@ -227,14 +227,37 @@ def _filter_label_candidates(labels: list[dict], roi: pymupdf.Rect) -> list[dict
     if hem_near >= 2 and hem_near >= dash_near:
         labels = [l for l in labels if l["hemisphere"]]
     labels = [l for l in labels if edge_distance(l) <= _LABEL_EDGE_MAX and (l["hemisphere"] or edge_distance(l) <= 30.0)]
-    by_text: dict[str, list[dict]] = {}
-    for l in labels:
-        by_text.setdefault(l["text"], []).append(l)
+    # Ayni sayisal etiket LAT ve LONG eksenlerinde birlikte bulunabilir.
+    # Tekrar kontrolunu tum sayfa genelinde yapmak iki farkli eksenin etiketlerini
+    # birbirine karistirip ikisini de siliyordu (or. 16-7 chart'indaki 38-30).
+    # Once her etiketi geometrik konumuna gore eksenine ata; kose etiketlerinde
+    # mevcut coklu-kanit tercihini kullan. Eksen belirsizse guvenli tarafta kal
+    # ve etiketi tekrar filtresiyle silme.
+    axis_preferences = _axis_preferences(labels, roi)
+    by_text_axis: dict[tuple[str, str], list[dict]] = {}
+    for index, label in enumerate(labels):
+        axis = label.get("letter_axis")
+        if axis not in ("LAT", "LONG"):
+            feasible = set()
+            if min(abs(label["x"] - roi.x0), abs(label["x"] - roi.x1)) <= _LABEL_EDGE_MAX:
+                feasible.add("LAT")
+            if min(abs(label["y"] - roi.y0), abs(label["y"] - roi.y1)) <= _LABEL_EDGE_MAX:
+                feasible.add("LONG")
+            if len(feasible) == 1:
+                axis = next(iter(feasible))
+            elif len(feasible) > 1:
+                axis = axis_preferences.get(index)
+        if axis in ("LAT", "LONG"):
+            by_text_axis.setdefault((label["text"], axis), []).append(label)
+
     drop = set()
-    for text, items in by_text.items():
-        if len(items) >= 2 and max(math.hypot(a["x"] - b["x"], a["y"] - b["y"]) for a in items for b in items) > 200.0:
-            drop.update(id(i) for i in items)
-    return [l for l in labels if id(l) not in drop]
+    for (_text, _axis), items in by_text_axis.items():
+        if len(items) >= 2 and max(
+            math.hypot(a["x"] - b["x"], a["y"] - b["y"])
+            for a in items for b in items
+        ) > 200.0:
+            drop.update(id(item) for item in items)
+    return [label for label in labels if id(label) not in drop]
 
 
 def _axis_preferences(labels: list[dict], roi: pymupdf.Rect) -> dict[int, str]:

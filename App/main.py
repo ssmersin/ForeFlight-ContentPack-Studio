@@ -107,12 +107,14 @@ def main() -> int:
 
     #Claude Denemesi
     geopdf_dir = hedef_root / "02-GeoPDF"
+    geopdf_manifest = hedef_root / "geopdf_manifest.csv"
     geo_results = run_aerodrome_geopdf(
         first_dir, geopdf_dir, charts,
         diagnostic_dir=(hedef_root / "02-GeoPDF-Diagnostic") if args.diagnostic else None,
+        manifest_output_path=geopdf_manifest,
     )
     geo_ok = sum(1 for _, rep in geo_results if rep["status"] == "OK")
-    print(f"02-GeoPDF     : {geo_ok}/{len(geo_results)}  ({geopdf_dir / 'geopdf_manifest.csv'})")
+    print(f"02-GeoPDF     : {geo_ok}/{len(geo_results)}  ({geopdf_manifest})")
     for name, rep in geo_results:
         if rep["status"] != "OK":
             print(f"  {rep['status']}: {name}")

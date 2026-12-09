@@ -446,8 +446,9 @@ def georeference_aerodrome_page(source_pdf: Path, roi_data: dict, output_pdf: Pa
             if method == "ticks":
                 tick_marks(page, raw_point, draw_line, upright_text)
             arp_text = ""
-            if fit is not None and failure is None and arp and arp.get("arp_xy"):
-                ax, ay = arp["arp_xy"]
+            if fit is not None and failure is None and arp:
+                if arp.get("arp_xy"):
+                    ax, ay = arp["arp_xy"]
                 if 0 <= ax <= page.rect.width and 0 <= ay <= page.rect.height:
                     draw_line((ax - 9, ay), (ax + 9, ay), color=magenta, width=1.2, overlay=True)
                     draw_line((ax, ay - 9), (ax, ay + 9), color=magenta, width=1.2, overlay=True)
@@ -456,7 +457,7 @@ def georeference_aerodrome_page(source_pdf: Path, roi_data: dict, output_pdf: Pa
                 for index, (sx, sy) in enumerate(arp.get("symbol_candidates", ())):
                     page.draw_circle(raw_point(sx, sy), 9, color=(1.0, 0.0, 0.8), width=1.4, overlay=True)
                     upright_text((sx + 10, sy - 8), f"ARP ADAYI {index+1}", (1.0, 0.0, 0.8), size=7.0)
-                if arp["outside_km"] > 0:
+                if arp.get("outside_km") is not None and arp["outside_km"] > 0:
                     arp_text = f" | ARP ROI DISINDA {arp['outside_km']:.0f} km (referans)"
                 elif arp.get("offset_m") is not None:
                     arp_text = f" | ARP simge farki {arp['offset_m']:.0f} m (referans)"

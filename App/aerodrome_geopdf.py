@@ -449,20 +449,20 @@ def georeference_aerodrome_page(source_pdf: Path, roi_data: dict, output_pdf: Pa
             if fit is not None and failure is None and arp:
                 if arp.get("arp_xy"):
                     ax, ay = arp["arp_xy"]
-                if 0 <= ax <= page.rect.width and 0 <= ay <= page.rect.height:
-                    draw_line((ax - 9, ay), (ax + 9, ay), color=magenta, width=1.2, overlay=True)
-                    draw_line((ax, ay - 9), (ax, ay + 9), color=magenta, width=1.2, overlay=True)
-                    page.draw_circle(raw_point(ax, ay), 7, color=magenta, width=1.2, overlay=True)
-                    upright_text((ax + 10, ay - 8), f"ARP: {arp['arp_text']}", magenta, size=7.0, boxed=True, frame=magenta)
+                    if 0 <= ax <= page.rect.width and 0 <= ay <= page.rect.height:
+                        draw_line((ax - 9, ay), (ax + 9, ay), color=magenta, width=1.2, overlay=True)
+                        draw_line((ax, ay - 9), (ax, ay + 9), color=magenta, width=1.2, overlay=True)
+                        page.draw_circle(raw_point(ax, ay), 7, color=magenta, width=1.2, overlay=True)
+                        upright_text((ax + 10, ay - 8), f"ARP: {arp['arp_text']}", magenta, size=7.0, boxed=True, frame=magenta)
+                    if arp.get("outside_km") is not None and arp["outside_km"] > 0:
+                        arp_text = f" | ARP ROI DISINDA {arp['outside_km']:.0f} km (referans)"
+                    elif arp.get("offset_m") is not None:
+                        arp_text = f" | ARP simge farki {arp['offset_m']:.0f} m (referans)"
+                    else:
+                        arp_text = " | ARP koordinati ROI icinde (referans)"
                 for index, (sx, sy) in enumerate(arp.get("symbol_candidates", ())):
                     page.draw_circle(raw_point(sx, sy), 9, color=(1.0, 0.0, 0.8), width=1.4, overlay=True)
                     upright_text((sx + 10, sy - 8), f"ARP ADAYI {index+1}", (1.0, 0.0, 0.8), size=7.0)
-                if arp.get("outside_km") is not None and arp["outside_km"] > 0:
-                    arp_text = f" | ARP ROI DISINDA {arp['outside_km']:.0f} km (referans)"
-                elif arp.get("offset_m") is not None:
-                    arp_text = f" | ARP simge farki {arp['offset_m']:.0f} m (referans)"
-                else:
-                    arp_text = " | ARP ROI icinde (referans)"
             if reference and reference.get("kind") == "APPROACH_COORD_TEXT" and reference.get("arp_xy"):
                 rx, ry = reference["arp_xy"]
                 page.draw_circle(raw_point(rx, ry), 8, color=(0.0, 0.65, 0.2), width=1.3, overlay=True)

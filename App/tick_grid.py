@@ -380,6 +380,12 @@ def _reconcile_values(rows: list[dict], axis: str) -> list[str]:
         a, start, end, caption, value, hem, slope, center = r["item"]
         new_caption = _format_coordinate(expected, axis, hem)
         r["item"] = (a, start, end, new_caption, expected, hem, slope, center)
+        label = r.get("label") or {}
+        r["correction"] = {
+            "axis": axis, "old_text": caption, "new_text": new_caption,
+            "x": label.get("x"), "y": label.get("y"),
+            "old_value": vals[i], "new_value": expected,
+        }
         notes.append(f"{axis} etiketi duzeltildi: {caption} -> {new_caption} (tick araliklari esit, dizi {step * 60:.0f}' adimli)")
     return notes
 
@@ -471,13 +477,15 @@ def detect_tick_grid_candidates(page: pymupdf.Page, roi: pymupdf.Rect) -> dict:
         caption = _format_coordinate(value, axis, hem)
         start, end = ((roi.x0, roi.x1) if horizontal else (roi.y0, roi.y1))
         item = (a, start, end, caption, value, hem, slope, center)
-        raw_lines[axis].append({"cost": cost, "item": item, "points": points,
+        raw_lines[axis].append({"cost": cost, "item": item, "points": points, "label": lab,
                                 "mode": "two-edge" if opp else "single-edge"})
 
     corrections: list[str] = []
+    correction_details: list[dict] = []
     for axis in ("LAT", "LONG"):
         rows = sorted(raw_lines[axis], key=lambda r: r["item"][0])
         corrections.extend(_reconcile_values(rows, axis))
+        correction_details.extend(r["correction"] for r in rows if r.get("correction"))
         for r in rows:  # ayni degerli (duzeltme sonrasi hala cakisan) satirlardan en dusuk maliyetli kalir
             key = round(r["item"][4], 6)
             old = lines[axis].get(key)
@@ -512,6 +520,7 @@ def detect_tick_grid_candidates(page: pymupdf.Page, roi: pymupdf.Rect) -> dict:
         "calculation": calculation, "roi": roi,
         "method": "ticks", "tick_points": tick_points,
         "unused_ticks": unused_ticks, "unmatched_labels": unmatched_labels, "label_corrections": corrections,
+        "label_corrections_detail": correction_details,
         "unparsed_near_ticks": _unparsed_near_ticks(page, roi, ticks, labels),
         "font_risks": [r["font"] for r in font_report(page) if r["risk"]],
         "tick_mode": "two-edge" if modes == {"two-edge"} else ("/".join(sorted(modes)) if modes else ""),

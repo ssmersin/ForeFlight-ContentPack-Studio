@@ -266,12 +266,13 @@ def _draw_geopdf_correction_notes(page: pymupdf.Page, source_page: pymupdf.Page,
         page.draw_line(anchor, (box.x0 if anchor[0] < box.x0 else box.x1,
                                 min(max(anchor[1], box.y0), box.y1)),
                        color=ink, width=0.55, overlay=True)
-        page.draw_rect(box, color=ink, fill=(1, 1, 1), width=0.45, fill_opacity=0.96, overlay=True)
+        # Transparent annotation: never mask the chart's original coordinate text.
+        page.draw_rect(box, color=ink, fill=None, width=0.45, overlay=True)
         page.insert_text((box.x0 + 3.0, box.y0 + 11.5), text, fontsize=size, fontname="helv",
                          color=ink, overlay=True)
 
     # ARP/reference note is written only when an independent chart symbol was located.
-    if method == "lines" and arp and arp.get("symbol_xy"):
+    if method == "lines" and arp and arp.get("symbol_xy") and (arp.get("offset_pt") or 0.0) > 10.0:
         sx, sy = arp["symbol_xy"]
         corrected_lon, corrected_lat = _xy_to_lonlat(fit, sx, sy)
         original = arp.get("arp_text", "")
@@ -452,6 +453,9 @@ def georeference_aerodrome_page(source_pdf: Path, roi_data: dict, output_pdf: Pa
                     draw_line((ax, ay - 9), (ax, ay + 9), color=magenta, width=1.2, overlay=True)
                     page.draw_circle(raw_point(ax, ay), 7, color=magenta, width=1.2, overlay=True)
                     upright_text((ax + 10, ay - 8), f"ARP: {arp['arp_text']}", magenta, size=7.0, boxed=True, frame=magenta)
+                for index, (sx, sy) in enumerate(arp.get("symbol_candidates", ())):
+                    page.draw_circle(raw_point(sx, sy), 9, color=(1.0, 0.0, 0.8), width=1.4, overlay=True)
+                    upright_text((sx + 10, sy - 8), f"ARP ADAYI {index+1}", (1.0, 0.0, 0.8), size=7.0)
                 if arp["outside_km"] > 0:
                     arp_text = f" | ARP ROI DISINDA {arp['outside_km']:.0f} km (referans)"
                 elif arp.get("offset_m") is not None:

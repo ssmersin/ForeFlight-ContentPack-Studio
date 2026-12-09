@@ -135,49 +135,91 @@ def _lonlat_to_xy(fit, lon: float, lat: float):
 ARP_WARN_KM = 25.0  # ARP, grid'e gore ROI'den bundan uzaktaysa UYARI (georef yine uretilir)
 
 
+def _small_symbol_candidates(page: pymupdf.Page, roi: pymupdf.Rect) -> list[tuple[float, float]]:
+    """Aerodrome Diagram icin koordinattan bagimsiz kucuk vektor sembol adaylari."""
+    found = []
+    matrix = page.rotation_matrix
+    for drawing in page.get_drawings():
+        rect = pymupdf.Rect(drawing["rect"]) * matrix
+        rect.normalize()
+        if not (5.0 <= rect.width <= 18.0 and 5.0 <= rect.height <= 18.0):
+            continue
+        if abs(rect.width - rect.height) > 4.0 or len(drawing.get("items", ())) < 2:
+            continue
+        center = ((rect.x0 + rect.x1) / 2.0, (rect.y0 + rect.y1) / 2.0)
+        if roi.contains(pymupdf.Point(*center)):
+            if not any(math.hypot(center[0]-p[0], center[1]-p[1]) < 2.0 for p in found):
+                found.append(center)
+    return found
+
+
+def _rma_ring_center(page: pymupdf.Page, roi: pymupdf.Rect) -> dict:
+    """RMA mesafe halkalarinin ortak geometrik merkezini arar; tek daireyi merkez kaniti saymaz."""
+    groups: list[dict] = []
+    matrix = page.rotation_matrix
+    for drawing in page.get_drawings():
+        rect = pymupdf.Rect(drawing["rect"]) * matrix
+        rect.normalize()
+        if rect.width < 20.0 or rect.height < 20.0 or rect.width > roi.width * 0.9 or rect.height > roi.height * 0.9:
+            continue
+        if abs(rect.width - rect.height) > max(2.5, max(rect.width, rect.height) * 0.025):
+            continue
+        cx, cy = (rect.x0 + rect.x1) / 2.0, (rect.y0 + rect.y1) / 2.0
+        if not roi.contains(pymupdf.Point(cx, cy)):
+            continue
+        radius = (rect.width + rect.height) / 4.0
+        group = next((g for g in groups if math.hypot(cx-g["x"], cy-g["y"]) <= 2.5), None)
+        if group is None:
+            groups.append({"x": cx, "y": cy, "radii": [radius]})
+        else:
+            group["radii"].append(radius)
+    valid = [g for g in groups if len({round(r, 1) for r in g["radii"]}) >= 2]
+    if len(valid) == 1:
+        g = valid[0]
+        return {"status": "FOUND", "xy": (g["x"], g["y"]), "ring_count": len(g["radii"]), "candidates": valid}
+    return {"status": "AMBIGUOUS" if valid else "NOT_FOUND", "xy": None,
+            "ring_count": 0, "candidates": valid}
+
+
 def arp_check(page: pymupdf.Page, fit: dict, roi: pymupdf.Rect, symbol: bool = True) -> dict | None:
-    """ARP koordinati yalnizca REFERANSTIR; georef'e girmez, sonucu degistirmez.
-    Chartta ARP hassas isaretlenmedigi icin burada tersi olculur: grid'den hesaplanan georef'e gore
-    ARP nereye dusuyor? (ROI icinde mi, disindaysa kac km uzakta, varsa simgeye farki)."""
+    """Aerodrome Diagram ARP koordinatini, simgeden BAGIMSIZ olarak karsilastirir."""
+    parsed = None
     for line in _collect_text_lines(page, page.rect):
         m = _ARP_RE.search(line["text"])
         if not m:
             continue
         lat = float(m.group(1)) + float(m.group(2).replace(",", ".")) / 60.0
         lon = float(m.group(4)) + float(m.group(5).replace(",", ".")) / 60.0
-        if m.group(3).upper() == "S":
-            lat = -lat
-        if m.group(6).upper() == "W":
-            lon = -lon
+        if m.group(3).upper() == "S": lat = -lat
+        if m.group(6).upper() == "W": lon = -lon
         px, py = _lonlat_to_xy(fit, lon, lat)
         mean_scale = (fit["m_per_pt_x"] + fit["m_per_pt_y"]) / 2.0
-        dx = max(roi.x0 - px, 0.0, px - roi.x1)
-        dy = max(roi.y0 - py, 0.0, py - roi.y1)
+        dx = max(roi.x0-px, 0.0, px-roi.x1)
+        dy = max(roi.y0-py, 0.0, py-roi.y1)
         outside_km = math.hypot(dx, dy) * mean_scale / 1000.0
-        result = {"arp_text": m.group(0).strip(), "arp_xy": (px, py), "in_roi": outside_km == 0.0, "outside_km": outside_km,
-                  "offset_pt": None, "offset_m": None, "note": ""}
-        if outside_km > 0.0:
-            result["note"] = f"ARP grid'e gore ROI disinda ({outside_km:.1f} km)"
-            return result
-        if symbol:  # yalniz cizili aerodrome gridinde: ARP simgesine uzaklik (guvenilirlik gostergesi)
-            rm = page.rotation_matrix
-            best = None
-            best_xy = None
-            for d in page.get_drawings():
-                r = pymupdf.Rect(d["rect"]) * rm
-                r.normalize()
-                if 5.0 <= r.width <= 18.0 and 5.0 <= r.height <= 18.0 and len(d.get("items", ())) >= 2:
-                    cx, cy = (r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2
-                    dist = math.hypot(cx - px, cy - py)
-                    if dist <= 25.0 and (best is None or dist < best):
-                        best, best_xy = dist, (cx, cy)
-            result["offset_pt"] = best
-            result["offset_m"] = None if best is None else best * mean_scale
-            result["symbol_xy"] = best_xy if best is not None else None
-            result["note"] = "" if best is not None else "ARP simgesi bulunamadi"
-        return result
-    return None
-
+        parsed = {"arp_text": m.group(0).strip(), "arp_xy": (px, py), "outside_km": outside_km,
+                  "in_roi": outside_km == 0.0, "offset_pt": None, "offset_m": None,
+                  "symbol_xy": None, "symbol_candidates": [], "note": ""}
+        break
+    if not symbol:
+        return parsed
+    candidates = _small_symbol_candidates(page, roi)
+    if parsed is None:
+        parsed = {"arp_text": "", "arp_xy": None, "outside_km": None, "in_roi": None,
+                  "offset_pt": None, "offset_m": None, "symbol_xy": None, "note": ""}
+    parsed["symbol_candidates"] = candidates
+    if len(candidates) == 1:
+        parsed["symbol_xy"] = candidates[0]
+        if parsed["arp_xy"] is not None:
+            parsed["offset_pt"] = math.hypot(candidates[0][0]-parsed["arp_xy"][0],
+                                             candidates[0][1]-parsed["arp_xy"][1])
+            parsed["offset_m"] = parsed["offset_pt"] * (fit["m_per_pt_x"]+fit["m_per_pt_y"])/2.0
+        parsed["note"] = "Tek ARP simge adayi bulundu"
+    elif not candidates:
+        parsed["note"] = "ARP simgesi bulunamadi"
+    else:
+        parsed["note"] = f"ARP simgesi belirsiz: {len(candidates)} aday"
+    return parsed
 
 # ------------------------------------------------------------------ PDF yazimi
 def _fmt(value: float) -> str:

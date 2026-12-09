@@ -375,12 +375,13 @@ def write_geopdf(src_pdf: Path, dst_pdf: Path, fit: dict,
 
 # ------------------------------------------------------------------ tek sayfa
 def georeference_aerodrome_page(source_pdf: Path, roi_data: dict, output_pdf: Path,
-                                diagnostic_path: Path | None = None, method: str = "lines") -> dict:
+                                diagnostic_path: Path | None = None, method: str = "lines",
+                                chart_type: str = "") -> dict:
     """method: "lines" (aerodrome: cizili grid) | "ticks" (Approach / Radar Minimum Altitudes: kenar tick'leri).
     Hata durumunda da (mumkunse) teshis gorseli yazilir; sonra GeoreferenceError firlatilir."""
     detector = detect_page_grid_candidates if method == "lines" else detect_tick_grid_candidates
     doc = pymupdf.open(source_pdf)
-    fit = arp = None
+    fit = arp = reference = None
     failure: Exception | None = None
     report: dict = {"method": method}
     try:
@@ -404,7 +405,13 @@ def georeference_aerodrome_page(source_pdf: Path, roi_data: dict, output_pdf: Pa
                             f"afin degil (projeksiyon duyarli model gerekir)")
                 raise GeoreferenceError(
                     f"uydurma artigi yuksek: RMS {fit['rms_pt']:.1f} pt ({fit['rms_m']:.0f} m) > {MAX_RMS_PT} pt{hint}")
-            arp = arp_check(page, fit, roi, symbol=(method == "lines"))
+            chart_kind = chart_type.strip().upper()
+            arp = arp_check(page, fit, roi, symbol=True) if chart_kind == "AERODROME DIAGRAM" else None
+            reference = _rma_ring_center(page, roi) if chart_kind == "RADAR MINIMUM ALTITUDES" else None
+            if chart_kind == "APPROACH":
+                reference = arp_check(page, fit, roi, symbol=False)
+                if reference:
+                    reference["kind"] = "APPROACH_COORD_TEXT"
         except GeoreferenceError as exc:
             detail = f"LAT={n_lat} LONG={n_lon}, etiket={len(candidates['labels'])}"
             if method == "ticks":
@@ -451,6 +458,21 @@ def georeference_aerodrome_page(source_pdf: Path, roi_data: dict, output_pdf: Pa
                     arp_text = f" | ARP simge farki {arp['offset_m']:.0f} m (referans)"
                 else:
                     arp_text = " | ARP ROI icinde (referans)"
+            if reference and reference.get("kind") == "APPROACH_COORD_TEXT" and reference.get("arp_xy"):
+                rx, ry = reference["arp_xy"]
+                page.draw_circle(raw_point(rx, ry), 8, color=(0.0, 0.65, 0.2), width=1.3, overlay=True)
+                upright_text((rx + 10, ry - 8), "KOORDINAT METNI (bagimsiz referans degil)",
+                             (0.0, 0.55, 0.15), size=7.0)
+            if reference and reference.get("status") in ("FOUND", "AMBIGUOUS"):
+                for index, candidate in enumerate(reference.get("candidates", ())):
+                    rx, ry = candidate["x"], candidate["y"]
+                    page.draw_circle(raw_point(rx, ry), 11, color=(0.0, 0.65, 0.2), width=1.5, overlay=True)
+                    upright_text((rx + 12, ry - 8), f"RMA HALKA MERKEZI {index+1}",
+                                 (0.0, 0.55, 0.15), size=7.0)
+                if reference.get("xy"):
+                    rx, ry = reference["xy"]
+                    page.draw_line(raw_point(rx-12, ry), raw_point(rx+12, ry), color=(0.0,0.65,0.2), width=1.5, overlay=True)
+                    page.draw_line(raw_point(rx, ry-12), raw_point(rx, ry+12), color=(0.0,0.65,0.2), width=1.5, overlay=True)
             if fit is not None and failure is None:
                 text = (f"GEOPDF[{method}] pts={len(points)} RMS={fit['rms_m']:.0f} m ({fit['rms_pt']:.2f} pt) "
                         f"MAX={fit['max_m']:.0f} m | {fit['m_per_pt_x']:.1f}/{fit['m_per_pt_y']:.1f} m/pt" + arp_text)
@@ -595,7 +617,8 @@ def run_geopdf_stage(input_dir: Path, output_dir: Path, charts: Iterable[object]
                     roi = _roi_for_current_page(record, probe[0].rect)
                 diag = None if diagnostic_dir is None else diagnostic_dir / f"{Path(filename).stem}_geopdf-diagnostic.png"
                 rep = georeference_aerodrome_page(
-                    source, {"x0": roi.x0, "y0": roi.y0, "x1": roi.x1, "y1": roi.y1}, target, diag, method)
+                    source, {"x0": roi.x0, "y0": roi.y0, "x1": roi.x1, "y1": roi.y1},
+                    target, diag, method, str(record.get("procedure", "")))
                 rep["status"] = f"REVIEW: {rep['review_reason']}" if rep.get("review_reason") else "OK"
             except GeoreferenceError as exc:
                 rep = {**getattr(exc, "report", {"method": method}), "status": f"SKIPPED: {exc}"}

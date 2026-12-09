@@ -539,7 +539,14 @@ def georeference_aerodrome_page(source_pdf: Path, roi_data: dict, output_pdf: Pa
             "source_page": annotation_page, "roi": roi, "arp": arp,
             "candidates": candidates, "method": method, "reference": reference,
         })
+    reference_offset_pt = None
+    if reference and reference.get("xy") and arp and arp.get("arp_xy"):
+        reference_offset_pt = math.hypot(reference["xy"][0]-arp["arp_xy"][0],
+                                         reference["xy"][1]-arp["arp_xy"][1])
     report.update({
+        "reference_status": (reference or {}).get("status", "TEXT_ONLY" if reference and reference.get("kind") == "APPROACH_COORD_TEXT" else ""),
+        "reference_xy": (reference or {}).get("xy") or (reference or {}).get("arp_xy"),
+        "reference_offset_pt": reference_offset_pt,
         "rms_m": fit["rms_m"], "max_m": fit["max_m"], "rms_pt": fit["rms_pt"],
         "m_per_pt_x": fit["m_per_pt_x"], "m_per_pt_y": fit["m_per_pt_y"],
         "corners_lat_lon": info["corners_lat_lon"],
@@ -662,7 +669,8 @@ def run_geopdf_stage(input_dir: Path, output_dir: Path, charts: Iterable[object]
         writer = csv.writer(stream)
         writer.writerow(("filename", "method", "status", "lat_lines", "long_lines", "calculated", "calc_step",
                          "control_points", "rms_m", "rms_pt", "max_m", "m_per_pt_x", "m_per_pt_y",
-                         "arp_symbol_offset_m", "arp_outside_roi_km", "arp_note", "notes",
+                         "arp_symbol_offset_m", "arp_outside_roi_km", "arp_note",
+                         "reference_status", "reference_x_pt", "reference_y_pt", "reference_offset_pt", "notes",
                          "LL_lat_lon", "UL_lat_lon", "UR_lat_lon", "LR_lat_lon"))
         for filename, rep in results:
             corners = rep.get("corners_lat_lon") or [("", "")] * 4
@@ -677,7 +685,11 @@ def run_geopdf_stage(input_dir: Path, output_dir: Path, charts: Iterable[object]
                 f"{rep['m_per_pt_y']:.3f}" if "m_per_pt_y" in rep else "",
                 f"{rep['arp_offset_m']:.1f}" if rep.get("arp_offset_m") is not None else "",
                 f"{rep['arp_outside_km']:.1f}" if rep.get("arp_outside_km") is not None else "",
-                rep.get("arp_note", ""), " | ".join(rep.get("notes", [])),
+                rep.get("arp_note", ""), rep.get("reference_status", ""),
+                f"{rep['reference_xy'][0]:.1f}" if rep.get("reference_xy") else "",
+                f"{rep['reference_xy'][1]:.1f}" if rep.get("reference_xy") else "",
+                f"{rep['reference_offset_pt']:.1f}" if rep.get("reference_offset_pt") is not None else "",
+                " | ".join(rep.get("notes", [])),
                 *[f"{c[0]:.7f},{c[1]:.7f}" if c[0] != "" else "" for c in corners],
             ])
     return results

@@ -503,7 +503,7 @@ def georeference_aerodrome_page(source_pdf: Path, roi_data: dict, output_pdf: Pa
                 corr = candidates.get("label_corrections") or []
                 if corr:
                     text += " | " + "; ".join(corr)
-                colour = (0.85, 0.0, 0.0) if (arp and arp["outside_km"] > ARP_WARN_KM) else magenta
+                colour = (0.85, 0.0, 0.0) if (arp and arp.get("outside_km") is not None and arp["outside_km"] > ARP_WARN_KM) else magenta
             else:
                 text = f"GEOREF YOK[{method}]: {failure}"
                 colour = (0.85, 0.0, 0.0)
@@ -521,7 +521,7 @@ def georeference_aerodrome_page(source_pdf: Path, roi_data: dict, output_pdf: Pa
         err.report = report
         raise err
     review_reason = None
-    if arp and arp["outside_km"] > ARP_WARN_KM:
+    if arp and arp.get("outside_km") is not None and arp["outside_km"] > ARP_WARN_KM:
         # georef gridden uretildi ama ARP ile celisiyor: GeoPDF YAZILMAZ, sayfa yalniz kontrol klasorune gider
         review_reason = (f"ARP grid'e gore ROI'den {arp['outside_km']:.0f} km uzakta; grid etiketleri veya ARP "
                          f"tutarsiz olabilir (georef grid'den hesaplandi, ARP hesaba katilmadi)")

@@ -313,15 +313,6 @@ def write_geopdf(src_pdf: Path, dst_pdf: Path, fit: dict,
         )
         doc.xref_set_key(page.xref, "VP", f"[{viewport} 0 R]")
 
-        if annotation_data:
-            source_page = annotation_data.get("source_page")
-            if source_page is not None:
-                _draw_geopdf_correction_notes(
-                    page, source_page, annotation_data["roi"], fit,
-                    annotation_data.get("arp"), annotation_data.get("candidates", {}),
-                    annotation_data.get("method", ""),
-                )
-
         dst_pdf.parent.mkdir(parents=True, exist_ok=True)
         annotation_result = {"arp_correction_notes": "", "tick_corrections_written": 0}
         if annotation_data:
@@ -471,6 +462,10 @@ def georeference_aerodrome_page(source_pdf: Path, roi_data: dict, output_pdf: Pa
         "tick_corrections_written": info.get("tick_corrections_written", 0),
     })
     report["notes"] = list(candidates.get("label_corrections", []))
+    if info.get("arp_correction_notes"):
+        report["notes"].append(f"ARP koordinat notu: {info['arp_correction_notes']}")
+    if info.get("tick_corrections_written"):
+        report["notes"].append(f"GeoPDF uzerine yazilan tick duzeltme notu: {info['tick_corrections_written']}")
     return report
 
 

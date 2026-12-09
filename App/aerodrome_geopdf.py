@@ -242,7 +242,7 @@ def _bake_rotation(src_doc: pymupdf.Document) -> pymupdf.Document:
 
 def _draw_geopdf_correction_notes(page: pymupdf.Page, source_page: pymupdf.Page,
                                    roi: pymupdf.Rect, fit: dict, arp: dict | None,
-                                   candidates: dict, method: str) -> dict:
+                                   candidates: dict, method: str, reference: dict | None = None) -> dict:
     """Write verified corrections on the deliverable GeoPDF only; diagnostics remain untouched."""
     ink = (0.55, 0.0, 0.65)
     written = {"arp_correction": None, "tick_corrections": 0}
@@ -287,6 +287,23 @@ def _draw_geopdf_correction_notes(page: pymupdf.Page, source_page: pymupdf.Page,
                 note_box(f"ARP DUZELTME: {_format_geo_coordinate(corrected_lat, corrected_lon)}",
                          anchor, (r.x1 + 5.0, r.y0 + 2.0))
                 written["arp_correction"] = _format_geo_coordinate(corrected_lat, corrected_lon)
+
+    # RMA: compare the printed center coordinate with the independently detected ring center.
+    if method == "ticks" and reference and reference.get("status") == "FOUND" and reference.get("xy") and arp and arp.get("arp_xy"):
+        sx, sy = reference["xy"]
+        px, py = arp["arp_xy"]
+        offset = math.hypot(sx-px, sy-py)
+        if offset > 10.0:
+            corrected_lon, corrected_lat = _xy_to_lonlat(fit, sx, sy)
+            original = arp.get("arp_text", "")
+            lines = _collect_text_lines(source_page, source_page.rect)
+            match = next((ln for ln in lines if original and original in ln["text"]), None)
+            if match and abs(corrected_lat) <= 90 and abs(corrected_lon) <= 180:
+                r = match["rect"]
+                anchor = ((r.x0+r.x1)/2, (r.y0+r.y1)/2)
+                corrected = _format_geo_coordinate(corrected_lat, corrected_lon)
+                note_box(f"RMA MERKEZ DUZELTME: {corrected}", anchor, (r.x1+5.0, r.y0+2.0))
+                written["arp_correction"] = corrected
 
     # Tick labels: retain the original printed value and put the corrected value beside it.
     for item in candidates.get("label_corrections_detail", ()):
@@ -362,7 +379,7 @@ def write_geopdf(src_pdf: Path, dst_pdf: Path, fit: dict,
             annotation_result = _draw_geopdf_correction_notes(
                 page, annotation_data["source_page"], annotation_data["roi"], fit,
                 annotation_data.get("arp"), annotation_data.get("candidates", {}),
-                annotation_data.get("method", ""),
+                annotation_data.get("method", ""), annotation_data.get("reference"),
             )
         doc.save(str(dst_pdf), garbage=4, deflate=True, clean=True)
         return {"corners_lat_lon": corner_lonlat, "page_w": width, "page_h": height,
@@ -409,6 +426,8 @@ def georeference_aerodrome_page(source_pdf: Path, roi_data: dict, output_pdf: Pa
             chart_kind = chart_type.strip().upper()
             arp = arp_check(page, fit, roi, symbol=True) if chart_kind == "AERODROME DIAGRAM" else None
             reference = _rma_ring_center(page, roi) if chart_kind == "RADAR MINIMUM ALTITUDES" else None
+            if chart_kind == "RADAR MINIMUM ALTITUDES":
+                arp = arp_check(page, fit, roi, symbol=False)
             if chart_kind == "APPROACH":
                 reference = arp_check(page, fit, roi, symbol=False)
                 if reference:
@@ -518,7 +537,7 @@ def georeference_aerodrome_page(source_pdf: Path, roi_data: dict, output_pdf: Pa
         annotation_page = annotation_doc[0]
         info = write_geopdf(source_pdf, output_pdf, fit, {
             "source_page": annotation_page, "roi": roi, "arp": arp,
-            "candidates": candidates, "method": method,
+            "candidates": candidates, "method": method, "reference": reference,
         })
     report.update({
         "rms_m": fit["rms_m"], "max_m": fit["max_m"], "rms_pt": fit["rms_pt"],

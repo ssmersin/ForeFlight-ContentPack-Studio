@@ -63,7 +63,7 @@ class RoiReferenceStageTests(unittest.TestCase):
             manifest.write_text(json.dumps({
                 "A.pdf": {"roi": roi}, "B.pdf": {"roi": roi},
             }), encoding="utf-8")
-            output = root / "02-ROI-Diagnostic" / "ROI-Diagnostic.GeoPDF"
+            output = root / "02-ROI-Diagnostic" / "ROI-Diagnostic.pdf"
             review = root / "02-ROI-Kontrol"
             report = root / "roi_diagnostic_manifest.csv"
             with patch.object(roi_reference_stage, "_compare_overlap", return_value={
@@ -99,7 +99,7 @@ class RoiReferenceStageTests(unittest.TestCase):
             manifest.write_text(json.dumps({
                 "A.pdf": {"roi": roi}, "B.pdf": {"roi": roi},
             }), encoding="utf-8")
-            output = root / "02-ROI-Diagnostic" / "ROI-Diagnostic.GeoPDF"
+            output = root / "02-ROI-Diagnostic" / "ROI-Diagnostic.pdf"
             review = root / "02-ROI-Kontrol"
             report = root / "roi_diagnostic_manifest.csv"
             with patch.object(roi_reference_stage, "_compare_overlap", return_value={
@@ -131,7 +131,7 @@ class RoiReferenceStageTests(unittest.TestCase):
             manifest.write_text(json.dumps({
                 "A.pdf": {"roi": roi}, "B.pdf": {"roi": roi}, "C.pdf": {"roi": roi},
             }), encoding="utf-8")
-            output = root / "02-ROI-Diagnostic" / "ROI-Diagnostic.GeoPDF"
+            output = root / "02-ROI-Diagnostic" / "ROI-Diagnostic.pdf"
             review = root / "02-ROI-Kontrol"
             report = root / "roi_diagnostic_manifest.csv"
 

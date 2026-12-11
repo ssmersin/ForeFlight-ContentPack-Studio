@@ -442,7 +442,9 @@ def run_roi_reference_stage(
                     row["pair_metrics"].append(
                         f"{partner}: overlap={ratio:.1%}, matches={result['matches']}, "
                         f"inliers={result['inliers']}, median={result['median_error_m']}, "
-                        f"P90={result['p90_error_m']}"
+                        f"P90={result['p90_error_m']}, "
+                        f"inlier_ratio={result.get('inlier_ratio')}, "
+                        f"spread={result.get('spread_ratio')}"
                     )
                     if result["compatible"] is True:
                         row["compatible_count"] += 1

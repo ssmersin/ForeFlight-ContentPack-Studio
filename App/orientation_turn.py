@@ -649,10 +649,10 @@ APPROACH_COORD_RE = re.compile(
     r"\b\d{2,3}[- ]\d{2}(?:[- ]\d{2}(?:\.\d+)?)?\s*[EW]\b", re.I
 )
 APPROACH_LAT_PART_RE = re.compile(
-    r"\b\d{1,2}\s*[°º˚-]\s*\d{1,2}(?:[.,]\d+)?(?:\s*['′’])?\s*N\b", re.I
+    r"(?:\b[NS]\s*\d{1,2}\s*[°º˚-]\s*\d{1,2}(?:[.,]\d+)?(?:\s*['′’])?|\b\d{1,2}\s*[°º˚-]\s*\d{1,2}(?:[.,]\d+)?(?:\s*['′’])?\s*[NS]\b)", re.I
 )
 APPROACH_LON_PART_RE = re.compile(
-    r"\b\d{2,3}\s*[°º˚-]\s*\d{1,2}(?:[.,]\d+)?(?:\s*['′’])?\s*[EW]\b", re.I
+    r"(?:\b[EW]\s*\d{2,3}\s*[°º˚-]\s*\d{1,2}(?:[.,]\d+)?(?:\s*['′’])?|\b\d{2,3}\s*[°º˚-]\s*\d{1,2}(?:[.,]\d+)?(?:\s*['′’])?\s*[EW]\b)", re.I
 )
 APPROACH_ANCHOR_RE = re.compile(
     r"\b(?:EMG\s*SAFE\s*ALT|EMERG(?:ENCY)?\s*SAFE\s*ALT|CAUTION|IAF|IF|FAF|MAPt|S/S|HOLDING|HOLD|HLDG)\b", re.I

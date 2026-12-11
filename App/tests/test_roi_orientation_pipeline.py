@@ -70,7 +70,7 @@ class CombinedRoiOrientationPipelineTests(unittest.TestCase):
             finally:
                 output_doc.close()
 
-            manifest = json.loads((output_dir / "roi_manifest.json").read_text(encoding="utf-8"))
+            manifest = json.loads((output_dir.parent / "roi_manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["TEST.pdf"]["orientation"]["rotation_cw"], 90)
             self.assertTrue(manifest["TEST.pdf"]["orientation"]["applied"])
             self.assertIn("original_roi", manifest["TEST.pdf"])

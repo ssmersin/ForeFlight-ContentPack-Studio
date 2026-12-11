@@ -119,5 +119,47 @@ class RoiReferenceStageTests(unittest.TestCase):
             self.assertFalse(output.exists())
 
 
+    def test_group_consensus_keeps_consistent_pair_and_reviews_outlier(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            geopdf = root / "02-GeoPDF"
+            geopdf.mkdir()
+            for name in ("A.pdf", "B.pdf", "C.pdf"):
+                self._make_geopdf(geopdf / name)
+            manifest = root / "roi_manifest.json"
+            roi = {"x0": 50, "y0": 40, "x1": 350, "y1": 260}
+            manifest.write_text(json.dumps({
+                "A.pdf": {"roi": roi}, "B.pdf": {"roi": roi}, "C.pdf": {"roi": roi},
+            }), encoding="utf-8")
+            output = root / "02-ROI-Diagnostic" / "ROI-Diagnostic.GeoPDF"
+            review = root / "02-ROI-Kontrol"
+            report = root / "roi_diagnostic_manifest.csv"
+
+            def compare(first, second, _overlap, reference_lat=None):
+                compatible = {first["filename"], second["filename"]} == {"B.pdf", "C.pdf"}
+                return {
+                    "compatible": compatible, "matches": 30, "inliers": 20 if compatible else 1,
+                    "median_error_m": 2.0 if compatible else 900.0,
+                    "p90_error_m": 5.0 if compatible else 1200.0,
+                    "reason": "test mismatch" if not compatible else "",
+                }
+
+            with patch.object(roi_reference_stage, "_compare_overlap", side_effect=compare):
+                results = roi_reference_stage.run_roi_reference_stage(
+                    geopdf, manifest, output, review, report,
+                    successful_filenames=["A.pdf", "B.pdf", "C.pdf"],
+                )
+
+            statuses = {row["filename"]: row["status"] for row in results}
+            self.assertEqual(statuses, {"A.pdf": "REVIEW", "B.pdf": "OK", "C.pdf": "OK"})
+            self.assertTrue((review / "A.pdf").is_file())
+            self.assertTrue((geopdf / "B.pdf").is_file())
+            self.assertTrue((geopdf / "C.pdf").is_file())
+            reference = pymupdf.open(output)
+            try:
+                self.assertEqual(reference.page_count, 2)
+            finally:
+                reference.close()
+
 if __name__ == "__main__":
     unittest.main()

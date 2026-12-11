@@ -300,18 +300,39 @@ def run_roi_reference_stage(
     successful_filenames: list[str] | None = None,
 ) -> list[dict]:
     """Validate overlapping successful GeoPDF ROIs and create a multi-page reference GeoPDF."""
-    if not roi_manifest_path.is_file():
-        raise FileNotFoundError(f"ROI manifest bulunamadı: {roi_manifest_path}")
-    records = json.loads(roi_manifest_path.read_text(encoding="utf-8"))
     filenames = (
         sorted(set(successful_filenames))
         if successful_filenames is not None
         else sorted(path.name for path in geopdf_dir.glob("*.pdf"))
     )
+    if not filenames:
+        _write_reference_geopdf([], reference_pdf_path)
+        report_csv_path.parent.mkdir(parents=True, exist_ok=True)
+        with report_csv_path.open("w", newline="", encoding="utf-8-sig") as stream:
+            csv.writer(stream).writerow((
+                "filename", "status", "overlap_count", "compatible_count",
+                "review_count", "overlap_partners", "pair_metrics", "review_reasons",
+            ))
+        summary_path = reference_pdf_path.parent / "diagnostic_summary.txt"
+        summary_path.write_text(
+            "Successful GeoPDF inputs: 0\\nReference GeoPDF pages: 0\\nMoved to ROI review: 0\\n",
+            encoding="utf-8",
+        )
+        return []
+    if not roi_manifest_path.is_file():
+        raise FileNotFoundError(f"ROI manifest bulunamadı: {roi_manifest_path}")
+    records = json.loads(roi_manifest_path.read_text(encoding="utf-8"))
     items, reports, invalid = [], {}, []
     for filename in filenames:
         source = geopdf_dir / filename
         if not source.is_file():
+            invalid.append((filename, "Başarılı GeoPDF dosyası bulunamadı."))
+            reports[filename] = {
+                "filename": filename, "status": "REVIEW", "overlap_count": 0,
+                "compatible_count": 0, "review_count": 0,
+                "partners": [], "reasons": ["Başarılı GeoPDF dosyası bulunamadı."],
+                "pair_metrics": [],
+            }
             continue
         record = records.get(filename) or {}
         roi_data = record.get("roi")
@@ -402,6 +423,10 @@ def run_roi_reference_stage(
                 reports[item["filename"]]["status"] = "OK_NO_OVERLAP"
 
         page_count = _write_reference_geopdf(accepted, reference_pdf_path)
+
+        # Close every source PDF before moving files; Windows may lock open documents.
+        for item in items:
+            item["doc"].close()
 
         review_dir.mkdir(parents=True, exist_ok=True)
         for filename, reason in invalid:

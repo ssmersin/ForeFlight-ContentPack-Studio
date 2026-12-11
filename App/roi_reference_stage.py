@@ -315,7 +315,7 @@ def run_roi_reference_stage(
             ))
         summary_path = reference_pdf_path.parent / "diagnostic_summary.txt"
         summary_path.write_text(
-            "Successful GeoPDF inputs: 0\\nReference GeoPDF pages: 0\\nMoved to ROI review: 0\\n",
+            "Successful GeoPDF inputs: 0\nReference GeoPDF pages: 0\nMoved to ROI review: 0\n",
             encoding="utf-8",
         )
         return []

@@ -15,10 +15,12 @@ from pypdf import PdfReader, PdfWriter
 from aerodrome_geopdf import write_geopdf
 
 
-MIN_OVERLAP_RATIO = 0.01
-MIN_FEATURE_MATCHES = 8
+MIN_OVERLAP_RATIO = 0.001
+MIN_FEATURE_MATCHES = 30
 MAX_OVERLAP_ERROR_M = 250.0
 MAX_OVERLAP_P90_M = 500.0
+MIN_INLIER_RATIO = 0.20
+MIN_SPREAD_RATIO = 0.08
 
 
 def _geo_transform(pdf_path: Path) -> dict:
@@ -171,64 +173,87 @@ def _render_roi(page: pymupdf.Page, roi: pymupdf.Rect):
 
 
 def _compare_overlap(first: dict, second: dict,
-                     overlap_polygon: list[tuple[float, float]],
+                     overlap_polygon: list[tuple[float, float]] | None = None,
                      reference_lat: float | None = None) -> dict:
-    """Compare visual features inside the common geographic ROI, then compare their GeoPDF positions."""
+    """Match the complete chart ROIs, then test whether matched image locations agree geographically.
+
+    Do not crop feature detection to the GeoPDF intersection: a misplaced GeoPDF
+    is precisely what this stage must detect. The overlap polygon is retained in
+    the signature for compatibility with callers, but is not used to filter matches.
+    """
     image_a, sx_a, sy_a = _render_roi(first["page"], first["roi"])
     image_b, sx_b, sy_b = _render_roi(second["page"], second["roi"])
-    orb = cv2.ORB_create(nfeatures=6000, scaleFactor=1.2, nlevels=8)
+    orb = cv2.ORB_create(nfeatures=9000, scaleFactor=1.15, nlevels=10,
+                         edgeThreshold=15, patchSize=31, fastThreshold=10)
     key_a, desc_a = orb.detectAndCompute(image_a, None)
     key_b, desc_b = orb.detectAndCompute(image_b, None)
-    if desc_a is None or desc_b is None:
-        return {"compatible": None, "matches": 0, "inliers": 0,
-                "median_error_m": None, "p90_error_m": None,
-                "reason": "Görüntü özellikleri karşılaştırma için yetersiz; uyumluluk belirsiz."}
+    empty = {"compatible": None, "matches": 0, "inliers": 0,
+             "median_error_m": None, "p90_error_m": None,
+             "reason": "Görüntü eşleşmesi karar vermek için yetersiz."}
+    if desc_a is None or desc_b is None or len(key_a) < MIN_FEATURE_MATCHES or len(key_b) < MIN_FEATURE_MATCHES:
+        return empty
 
     matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
     pairs = matcher.knnMatch(desc_a, desc_b, k=2)
     good = [m for pair in pairs if len(pair) == 2
-            for m, n in [pair] if m.distance < 0.78 * n.distance]
-    errors = []
-    for match in good:
-        ka, kb = key_a[match.queryIdx].pt, key_b[match.trainIdx].pt
-        ax = first["roi"].x0 + ka[0] * sx_a
-        ay = first["roi"].y0 + ka[1] * sy_a
-        bx = second["roi"].x0 + kb[0] * sx_b
-        by = second["roi"].y0 + kb[1] * sy_b
-        geo_a = _geo_at(first["transform"], ax, ay)
-        geo_b = _geo_at(second["transform"], bx, by)
-        projected_a = _project_polygon([geo_a], reference_lat)[0]
-        projected_b = _project_polygon([geo_b], reference_lat)[0]
-        if not (_point_in_polygon(projected_a, overlap_polygon)
-                and _point_in_polygon(projected_b, overlap_polygon)):
-            continue
-        errors.append(_distance_m(geo_a, geo_b))
+            for m, n in [pair] if m.distance < 0.80 * n.distance]
+    if len(good) < MIN_FEATURE_MATCHES:
+        empty["matches"] = len(good)
+        return empty
 
-    inliers = [value for value in errors if value <= MAX_OVERLAP_ERROR_M]
-    median_error = float(np.median(inliers)) if inliers else None
-    p90_error = float(np.percentile(inliers, 90)) if inliers else None
-    compatible = None
-    if len(inliers) >= MIN_FEATURE_MATCHES:
-        compatible = (
-            median_error is not None and median_error <= MAX_OVERLAP_ERROR_M
-            and p90_error is not None and p90_error <= MAX_OVERLAP_P90_M
+    points_a = np.float32([key_a[m.queryIdx].pt for m in good])
+    points_b = np.float32([key_b[m.trainIdx].pt for m in good])
+    homography, mask = cv2.findHomography(points_a, points_b, cv2.RANSAC, 5.0)
+    if homography is None or mask is None:
+        empty["matches"] = len(good)
+        empty["reason"] = "Görsel eşleşmeler tek bir geometrik dönüşümle doğrulanamadı."
+        return empty
+    inlier_mask = mask.ravel().astype(bool)
+    inlier_matches = [match for match, keep in zip(good, inlier_mask) if keep]
+    inlier_ratio = len(inlier_matches) / max(1, len(good))
+    if len(inlier_matches) < MIN_FEATURE_MATCHES or inlier_ratio < MIN_INLIER_RATIO:
+        empty["matches"] = len(good)
+        empty["inliers"] = len(inlier_matches)
+        empty["reason"] = (
+            f"Görsel eşleşme uzlaşısı zayıf: {len(inlier_matches)}/{len(good)} "
+            f"geometrik iç-uyum ({inlier_ratio:.0%})."
         )
-    reason = "" if compatible is True else (
-        "Yeterli bağımsız eşleşme bulunamadı; uyumluluk belirsiz."
-        if compatible is None else
-        f"Ortak alan uyumu uyuşmuyor: eşleşme={len(inliers)}, "
-        f"medyan={median_error if median_error is not None else 'N/A'} m, "
-        f"P90={p90_error if p90_error is not None else 'N/A'} m."
+        return empty
+
+    # Reject matches concentrated in a tiny symbol/title region.
+    spread_a = np.ptp(points_a[inlier_mask], axis=0)
+    spread_b = np.ptp(points_b[inlier_mask], axis=0)
+    spread = min(
+        float(spread_a[0] * spread_a[1] / max(1.0, image_a.shape[1] * image_a.shape[0])),
+        float(spread_b[0] * spread_b[1] / max(1.0, image_b.shape[1] * image_b.shape[0])),
+    )
+    if spread < MIN_SPREAD_RATIO:
+        return {
+            "compatible": None, "matches": len(good), "inliers": len(inlier_matches),
+            "median_error_m": None, "p90_error_m": None,
+            "reason": f"Eşleşmeler haritaya yeterince dağılmıyor (alan oranı {spread:.1%}).",
+        }
+
+    errors = []
+    for match in inlier_matches:
+        ka, kb = key_a[match.queryIdx].pt, key_b[match.trainIdx].pt
+        ax, ay = first["roi"].x0 + ka[0] * sx_a, first["roi"].y0 + ka[1] * sy_a
+        bx, by = second["roi"].x0 + kb[0] * sx_b, second["roi"].y0 + kb[1] * sy_b
+        errors.append(_distance_m(_geo_at(first["transform"], ax, ay),
+                                  _geo_at(second["transform"], bx, by)))
+
+    median_error = float(np.median(errors))
+    p90_error = float(np.percentile(errors, 90))
+    compatible = median_error <= MAX_OVERLAP_ERROR_M and p90_error <= MAX_OVERLAP_P90_M
+    reason = "" if compatible else (
+        "Görsel olarak eşleşen harita noktalarının GeoRef koordinatları uyuşmuyor: "
+        f"{len(inlier_matches)} iç-uyum, medyan {median_error:.1f} m, P90 {p90_error:.1f} m."
     )
     return {
-        "compatible": compatible,
-        "matches": len(good),
-        "inliers": len(inliers),
-        "median_error_m": median_error,
-        "p90_error_m": p90_error,
-        "reason": reason,
+        "compatible": compatible, "matches": len(good), "inliers": len(inlier_matches),
+        "median_error_m": median_error, "p90_error_m": p90_error,
+        "reason": reason, "inlier_ratio": inlier_ratio, "spread_ratio": spread,
     }
-
 
 def _roi_polygon(item: dict) -> list[tuple[float, float]]:
     roi, transform = item["roi"], item["transform"]
@@ -427,75 +452,31 @@ def run_roi_reference_stage(
                             f"{second['filename'] if name == first['filename'] else first['filename']}: {result['reason']}"
                         )
 
-        # Pair failures do not condemn both charts. Keep a unique largest
-        # mutually-compatible subset within each connected overlap group.
-        overlap_graph = {item["filename"]: set() for item in items}
-        compatible_graph = {item["filename"]: set() for item in items}
-        for first_name, second_name, _ratio, result in pair_results:
-            overlap_graph[first_name].add(second_name)
-            overlap_graph[second_name].add(first_name)
-            if result["compatible"] is True:
-                compatible_graph[first_name].add(second_name)
-                compatible_graph[second_name].add(first_name)
-
-        def maximum_clique(nodes: set[str]) -> tuple[set[str], bool]:
-            best: set[str] = set()
-            best_size = 0
-            tied = False
-
-            def search(chosen: set[str], candidates: set[str]) -> None:
-                nonlocal best, best_size, tied
-                if len(chosen) + len(candidates) < best_size:
-                    return
-                if not candidates:
-                    size = len(chosen)
-                    if size > best_size:
-                        best, best_size, tied = set(chosen), size, False
-                    elif size == best_size and size:
-                        tied = True
-                    return
-                ordered = sorted(candidates, key=lambda n: len(compatible_graph[n] & candidates), reverse=True)
-                while ordered:
-                    node = ordered.pop(0)
-                    if node not in candidates:
-                        continue
-                    search(chosen | {node}, candidates & compatible_graph[node])
-                    candidates.remove(node)
-                    if len(chosen) + len(candidates) < best_size:
-                        break
-
-            search(set(), set(nodes))
-            return best, tied
-
-        visited: set[str] = set()
+        # Decide per page, not by a maximum clique over overlap-connected components.
+        # A broad RMA sheet must not bridge otherwise unrelated local chart groups.
+        # Only a geometrically strong visual match can accept or condemn a pair;
+        # weak/no visual evidence remains REVIEW-neutral.
         accepted_names: set[str] = set()
-        for start in overlap_graph:
-            if start in visited or not overlap_graph[start]:
-                continue
-            component, stack = set(), [start]
-            while stack:
-                node = stack.pop()
-                if node in component:
-                    continue
-                component.add(node)
-                stack.extend(overlap_graph[node] - component)
-            visited.update(component)
-            clique, tied = maximum_clique(component)
-            if len(clique) >= 2 and not tied:
-                accepted_names.update(clique)
-                for name in component - clique:
-                    flagged.add(name)
-                    reports[name]["reasons"].append(
-                        "Örtüşme grubunda tekil en büyük tutarlı alt grubun dışında kaldı."
-                    )
+        for item in items:
+            name = item["filename"]
+            row = reports[name]
+            if row["compatible_count"] > 0:
+                accepted_names.add(name)
+            elif row["review_count"] > 0:
+                flagged.add(name)
+                row["reasons"].append(
+                    "Güçlü görsel eşleşme bulundu ancak eşleşen noktaların GeoRef koordinatları uyuşmadı."
+                )
+            elif row["overlap_count"] == 0:
+                # No comparison partner is not evidence of a bad GeoRef.
+                accepted_names.add(name)
             else:
-                flagged.update(component)
-                for name in component:
-                    reports[name]["reasons"].append(
-                        "Örtüşme grubunda güvenilir ve tekil bir uyum uzlaşısı kurulamadı."
-                    )
+                # Overlap exists but visual evidence is insufficient to judge.
+                flagged.add(name)
+                row["reasons"].append(
+                    "Coğrafi örtüşme var ancak güvenilir görsel eşleşme üretilemedi; manuel kontrol gerekli."
+                )
 
-        accepted_names.update(name for name, neighbors in overlap_graph.items() if not neighbors)
         accepted = [item for item in items if item["filename"] in accepted_names]
         for name in flagged:
             reports[name]["status"] = "REVIEW"
@@ -544,8 +525,9 @@ def run_roi_reference_stage(
             f"Reference GeoPDF pages: {page_count}\n"
             f"Moved to ROI review: {len(flagged) + len(invalid)}\n"
             f"Overlapping pairs checked: {len(pair_results)}\n"
-            f"Overlap feature-match thresholds: >= {MIN_FEATURE_MATCHES} inliers, "
-            f"median <= {MAX_OVERLAP_ERROR_M:.0f} m, P90 <= {MAX_OVERLAP_P90_M:.0f} m\n",
+            f"Visual match thresholds: >= {MIN_FEATURE_MATCHES} RANSAC inliers, "
+            f"inlier ratio >= {MIN_INLIER_RATIO:.0%}, spread >= {MIN_SPREAD_RATIO:.0%}; "
+            f"GeoRef median <= {MAX_OVERLAP_ERROR_M:.0f} m, P90 <= {MAX_OVERLAP_P90_M:.0f} m\\n",
             encoding="utf-8",
         )
         return [reports[name] for name in filenames]

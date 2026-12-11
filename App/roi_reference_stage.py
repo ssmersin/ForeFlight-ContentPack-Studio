@@ -72,11 +72,19 @@ def _geo_at(transform: dict, x: float, y: float) -> tuple[float, float]:
     return lon, lat
 
 
-def _project_polygon(points: list[tuple[float, float]]) -> list[tuple[float, float]]:
-    mean_lat = sum(lat for _lon, lat in points) / len(points)
-    cosine = math.cos(math.radians(mean_lat))
+def _project_polygon(
+    points: list[tuple[float, float]], reference_lat: float | None = None,
+    origin_lon: float = 0.0, origin_lat: float = 0.0,
+) -> list[tuple[float, float]]:
+    """Project coordinates into one shared local equirectangular frame."""
+    if not points:
+        return []
+    if reference_lat is None:
+        reference_lat = sum(lat for _lon, lat in points) / len(points)
+    cosine = math.cos(math.radians(reference_lat))
     return [
-        (lon * 111_320.0 * cosine, lat * 111_320.0)
+        ((lon - origin_lon) * 111_320.0 * cosine,
+         (lat - origin_lat) * 111_320.0)
         for lon, lat in points
     ]
 
@@ -163,7 +171,8 @@ def _render_roi(page: pymupdf.Page, roi: pymupdf.Rect):
 
 
 def _compare_overlap(first: dict, second: dict,
-                     overlap_polygon: list[tuple[float, float]]) -> dict:
+                     overlap_polygon: list[tuple[float, float]],
+                     reference_lat: float | None = None) -> dict:
     """Compare visual features inside the common geographic ROI, then compare their GeoPDF positions."""
     image_a, sx_a, sy_a = _render_roi(first["page"], first["roi"])
     image_b, sx_b, sy_b = _render_roi(second["page"], second["roi"])
@@ -171,9 +180,9 @@ def _compare_overlap(first: dict, second: dict,
     key_a, desc_a = orb.detectAndCompute(image_a, None)
     key_b, desc_b = orb.detectAndCompute(image_b, None)
     if desc_a is None or desc_b is None:
-        return {"compatible": False, "matches": 0, "inliers": 0,
+        return {"compatible": None, "matches": 0, "inliers": 0,
                 "median_error_m": None, "p90_error_m": None,
-                "reason": "Ortak ROI alanında karşılaştırılabilir görüntü özelliği bulunamadı."}
+                "reason": "Görüntü özellikleri karşılaştırma için yetersiz; uyumluluk belirsiz."}
 
     matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
     pairs = matcher.knnMatch(desc_a, desc_b, k=2)
@@ -188,8 +197,8 @@ def _compare_overlap(first: dict, second: dict,
         by = second["roi"].y0 + kb[1] * sy_b
         geo_a = _geo_at(first["transform"], ax, ay)
         geo_b = _geo_at(second["transform"], bx, by)
-        projected_a = _project_polygon([geo_a])[0]
-        projected_b = _project_polygon([geo_b])[0]
+        projected_a = _project_polygon([geo_a], reference_lat)[0]
+        projected_b = _project_polygon([geo_b], reference_lat)[0]
         if not (_point_in_polygon(projected_a, overlap_polygon)
                 and _point_in_polygon(projected_b, overlap_polygon)):
             continue
@@ -198,13 +207,16 @@ def _compare_overlap(first: dict, second: dict,
     inliers = [value for value in errors if value <= MAX_OVERLAP_ERROR_M]
     median_error = float(np.median(inliers)) if inliers else None
     p90_error = float(np.percentile(inliers, 90)) if inliers else None
-    compatible = (
-        len(inliers) >= MIN_FEATURE_MATCHES
-        and median_error is not None and median_error <= MAX_OVERLAP_ERROR_M
-        and p90_error is not None and p90_error <= MAX_OVERLAP_P90_M
-    )
-    reason = "" if compatible else (
-        f"Ortak alan uyumu doğrulanamadı: eşleşme={len(inliers)}, "
+    compatible = None
+    if len(inliers) >= MIN_FEATURE_MATCHES:
+        compatible = (
+            median_error is not None and median_error <= MAX_OVERLAP_ERROR_M
+            and p90_error is not None and p90_error <= MAX_OVERLAP_P90_M
+        )
+    reason = "" if compatible is True else (
+        "Yeterli bağımsız eşleşme bulunamadı; uyumluluk belirsiz."
+        if compatible is None else
+        f"Ortak alan uyumu uyuşmuyor: eşleşme={len(inliers)}, "
         f"medyan={median_error if median_error is not None else 'N/A'} m, "
         f"P90={p90_error if p90_error is not None else 'N/A'} m."
     )
@@ -342,29 +354,25 @@ def run_roi_reference_stage(
                 raise ValueError("ROI manifest kaydı bulunamadı.")
             doc = pymupdf.open(source)
             if len(doc) != 1:
-                doc.close()
                 raise ValueError("Kaynak GeoPDF tek sayfalı değil.")
             page = doc[0]
             if page.rotation % 360:
-                doc.close()
                 raise ValueError("GeoPDF sayfası 0° yönünde değil; ROI koordinat uzayı belirsiz.")
             roi = pymupdf.Rect(
                 float(roi_data["x0"]), float(roi_data["y0"]),
                 float(roi_data["x1"]), float(roi_data["y1"]),
             )
             if roi.is_empty or roi.x0 < 0 or roi.y0 < 0 or roi.x1 > page.rect.width or roi.y1 > page.rect.height:
-                doc.close()
                 raise ValueError("ROI, GeoPDF sayfa sınırları dışında.")
             transform = _geo_transform(source)
             if abs(transform["width"] - page.rect.width) > 1.0 or abs(transform["height"] - page.rect.height) > 1.0:
-                doc.close()
                 raise ValueError("GeoPDF BBox ile sayfa ölçüleri uyuşmuyor.")
             item = {
                 "filename": filename, "source": source, "doc": doc, "page": page,
                 "roi": roi, "transform": transform,
             }
             item["geo_polygon"] = _roi_polygon(item)
-            item["projected_polygon"] = _project_polygon(item["geo_polygon"])
+            item["doc_closed"] = False
             items.append(item)
             reports[filename] = {
                 "filename": filename, "status": "OK", "overlap_count": 0,
@@ -387,14 +395,19 @@ def run_roi_reference_stage(
     try:
         for i, first in enumerate(items):
             for second in items[i + 1:]:
-                overlap = _clip_polygon(first["projected_polygon"], second["projected_polygon"])
+                reference_lat = sum(
+                    lat for _lon, lat in first["geo_polygon"] + second["geo_polygon"]
+                ) / (len(first["geo_polygon"]) + len(second["geo_polygon"]))
+                projected_a = _project_polygon(first["geo_polygon"], reference_lat)
+                projected_b = _project_polygon(second["geo_polygon"], reference_lat)
+                overlap = _clip_polygon(projected_a, projected_b)
                 overlap_area = abs(_signed_area(overlap)) if len(overlap) >= 3 else 0.0
-                area_a = abs(_signed_area(first["projected_polygon"]))
-                area_b = abs(_signed_area(second["projected_polygon"]))
+                area_a = abs(_signed_area(projected_a))
+                area_b = abs(_signed_area(projected_b))
                 ratio = overlap_area / max(1.0, min(area_a, area_b))
                 if ratio < MIN_OVERLAP_RATIO:
                     continue
-                result = _compare_overlap(first, second, overlap)
+                result = _compare_overlap(first, second, overlap, reference_lat)
                 pair_results.append((first["filename"], second["filename"], ratio, result))
                 for name in (first["filename"], second["filename"]):
                     row = reports[name]
@@ -406,27 +419,98 @@ def run_roi_reference_stage(
                         f"inliers={result['inliers']}, median={result['median_error_m']}, "
                         f"P90={result['p90_error_m']}"
                     )
-                    if result["compatible"]:
+                    if result["compatible"] is True:
                         row["compatible_count"] += 1
-                    else:
+                    elif result["compatible"] is False:
                         row["review_count"] += 1
                         row["reasons"].append(
                             f"{second['filename'] if name == first['filename'] else first['filename']}: {result['reason']}"
                         )
-                        flagged.add(name)
 
-        accepted = [item for item in items if item["filename"] not in flagged]
+        # Pair failures do not condemn both charts. Keep a unique largest
+        # mutually-compatible subset within each connected overlap group.
+        overlap_graph = {item["filename"]: set() for item in items}
+        compatible_graph = {item["filename"]: set() for item in items}
+        for first_name, second_name, _ratio, result in pair_results:
+            overlap_graph[first_name].add(second_name)
+            overlap_graph[second_name].add(first_name)
+            if result["compatible"] is True:
+                compatible_graph[first_name].add(second_name)
+                compatible_graph[second_name].add(first_name)
+
+        def maximum_clique(nodes: set[str]) -> tuple[set[str], bool]:
+            best: set[str] = set()
+            best_size = 0
+            tied = False
+
+            def search(chosen: set[str], candidates: set[str]) -> None:
+                nonlocal best, best_size, tied
+                if len(chosen) + len(candidates) < best_size:
+                    return
+                if not candidates:
+                    size = len(chosen)
+                    if size > best_size:
+                        best, best_size, tied = set(chosen), size, False
+                    elif size == best_size and size:
+                        tied = True
+                    return
+                ordered = sorted(candidates, key=lambda n: len(compatible_graph[n] & candidates), reverse=True)
+                while ordered:
+                    node = ordered.pop(0)
+                    if node not in candidates:
+                        continue
+                    search(chosen | {node}, candidates & compatible_graph[node])
+                    candidates.remove(node)
+                    if len(chosen) + len(candidates) < best_size:
+                        break
+
+            search(set(), set(nodes))
+            return best, tied
+
+        visited: set[str] = set()
+        accepted_names: set[str] = set()
+        for start in overlap_graph:
+            if start in visited or not overlap_graph[start]:
+                continue
+            component, stack = set(), [start]
+            while stack:
+                node = stack.pop()
+                if node in component:
+                    continue
+                component.add(node)
+                stack.extend(overlap_graph[node] - component)
+            visited.update(component)
+            clique, tied = maximum_clique(component)
+            if len(clique) >= 2 and not tied:
+                accepted_names.update(clique)
+                for name in component - clique:
+                    flagged.add(name)
+                    reports[name]["reasons"].append(
+                        "Örtüşme grubunda tekil en büyük tutarlı alt grubun dışında kaldı."
+                    )
+            else:
+                flagged.update(component)
+                for name in component:
+                    reports[name]["reasons"].append(
+                        "Örtüşme grubunda güvenilir ve tekil bir uyum uzlaşısı kurulamadı."
+                    )
+
+        accepted_names.update(name for name, neighbors in overlap_graph.items() if not neighbors)
+        accepted = [item for item in items if item["filename"] in accepted_names]
         for name in flagged:
             reports[name]["status"] = "REVIEW"
         for item in accepted:
-            if reports[item["filename"]]["overlap_count"] == 0:
-                reports[item["filename"]]["status"] = "OK_NO_OVERLAP"
+            reports[item["filename"]]["status"] = (
+                "OK_NO_OVERLAP" if reports[item["filename"]]["overlap_count"] == 0 else "OK"
+            )
 
         page_count = _write_reference_geopdf(accepted, reference_pdf_path)
 
         # Close every source PDF before moving files; Windows may lock open documents.
         for item in items:
-            item["doc"].close()
+            if not item["doc_closed"]:
+                item["doc"].close()
+                item["doc_closed"] = True
 
         review_dir.mkdir(parents=True, exist_ok=True)
         for filename, reason in invalid:
@@ -467,4 +551,6 @@ def run_roi_reference_stage(
         return [reports[name] for name in filenames]
     finally:
         for item in items:
-            item["doc"].close()
+            if not item["doc_closed"]:
+                item["doc"].close()
+                item["doc_closed"] = True

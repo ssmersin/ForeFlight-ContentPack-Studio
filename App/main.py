@@ -119,7 +119,7 @@ def main() -> int:
 
     # 03: Compare overlapping successful GeoPDF ROI areas and build one multi-page reference GeoPDF.
     roi_reference_dir = hedef_root / "02-ROI-Diagnostic"
-    roi_reference_pdf = roi_reference_dir / "ROI-Diagnostic.GeoPDF"
+    roi_reference_pdf = roi_reference_dir / "ROI-Diagnostic.pdf"
     roi_review_dir = hedef_root / "02-ROI-Kontrol"
     roi_report_csv = hedef_root / "roi_diagnostic_manifest.csv"
     try:

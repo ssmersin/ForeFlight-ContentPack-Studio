@@ -28,6 +28,8 @@ The application:
 4. Replaces an existing export with the same generated filename when rerun.\n5. Runs the established ROI/orientation logic as the isolated `01-Rotation` stage; this stage does not perform grid detection or GeoPDF conversion.
 6. Runs aerodrome grid detection and GeoPDF creation in the dedicated Stage 02 process. The Stage 01 PDF remains open while the grid is detected and a memory copy is converted to GeoPDF.
 7. Routes validated GeoPDFs to `02-GeoREF`, unsuccessful or incomplete cases to `02-Georef-Kontrol`, and writes grid overlay images plus `georef_manifest.json` to `02-GeoPDF-Diagnostic` when `--diagnostic` is enabled.\nThe writer currently supports explicitly verified WGS 84 (EPSG:4326) only and never silently assumes a datum.
+8. Uses only successful GeoPDFs and their saved ROI bounds to compare chart regions that overlap geographically. ORB feature correspondences are checked in geographic coordinates; pairs that cannot be verified or exceed the overlap-error limits are routed to `02-ROI-Kontrol`.
+9. Builds `02-ROI-Diagnostic/ROI-Diagnostic.GeoPDF` with one clipped, independently georeferenced page per accepted ROI, and writes `HEDEF/roi_diagnostic_manifest.csv` plus a short summary.
 
 Filenames are derived from the cover's effective-to date (for example, \`01 MAR 2027\` becomes \`MAR2027\`). The PDF page number in the manifest is the source document's 1-based page number.
 

@@ -10,6 +10,7 @@ from flip_parser import inspect_pdf
 from pdf_splitter import split_chart_pages
 from roi_orientation_pipeline import run_combined_roi_orientation_stage
 from georef_stage import run_georef_stage
+from roi_reference_stage import run_roi_reference_stage
 
 #CLAUDE Denemesi
 from aerodrome_geopdf import run_aerodrome_geopdf
@@ -115,6 +116,32 @@ def main() -> int:
     )
     geo_ok = sum(1 for _, rep in geo_results if rep["status"] == "OK")
     print(f"02-GeoPDF     : {geo_ok}/{len(geo_results)}  ({geopdf_manifest})")
+
+    # 03: Compare overlapping successful GeoPDF ROI areas and build one multi-page reference GeoPDF.
+    roi_reference_dir = hedef_root / "02-ROI-Diagnostic"
+    roi_reference_pdf = roi_reference_dir / "ROI-Diagnostic.GeoPDF"
+    roi_review_dir = hedef_root / "02-ROI-Kontrol"
+    roi_report_csv = hedef_root / "roi_diagnostic_manifest.csv"
+    try:
+        roi_results = run_roi_reference_stage(
+            geopdf_dir=geopdf_dir,
+            roi_manifest_path=hedef_root / "roi_manifest.json",
+            reference_pdf_path=roi_reference_pdf,
+            review_dir=roi_review_dir,
+            report_csv_path=roi_report_csv,
+            successful_filenames=[
+                name for name, rep in geo_results if rep.get("status") == "OK"
+            ],
+        )
+    except Exception as exc:
+        print(f"03-ROI REFERENCE ERROR: {type(exc).__name__}: {exc}")
+        return 4
+    roi_ok = sum(1 for row in roi_results if row["status"] in ("OK", "OK_NO_OVERLAP"))
+    roi_review = sum(1 for row in roi_results if row["status"] == "REVIEW")
+    print(f"03-ROI Reference: {roi_ok}/{len(roi_results)} accepted; {roi_review} review")
+    print(f"ROI GeoPDF     : {roi_reference_pdf}")
+    print(f"ROI CSV report : {roi_report_csv}")
+    print(f"ROI review     : {roi_review_dir}")
     for name, rep in geo_results:
         if rep["status"] != "OK":
             print(f"  {rep['status']}: {name}")

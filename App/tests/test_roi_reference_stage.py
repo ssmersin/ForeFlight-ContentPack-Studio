@@ -211,6 +211,40 @@ class RoiReferenceStageTests(unittest.TestCase):
             self.assertEqual(rows["RMA.pdf"]["overlap_count"], "0")
             self.assertEqual(rows["APPROACH.pdf"]["review_count"], "0")
 
+    def test_unverified_rma_candidate_is_reviewed_without_demoting_local_chart(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            geopdf = root / "02-GeoPDF"
+            geopdf.mkdir()
+            self._make_geopdf(geopdf / "RMA.pdf")
+            self._make_geopdf(geopdf / "APPROACH.pdf", longitude_offset=2.0)
+            manifest = root / "roi_manifest.json"
+            roi = {"x0": 50, "y0": 40, "x1": 350, "y1": 260}
+            manifest.write_text(json.dumps({
+                "RMA.pdf": {"roi": roi, "category": "RMA"},
+                "APPROACH.pdf": {"roi": roi, "category": "Approach"},
+            }), encoding="utf-8")
+            output = root / "02-ROI-Diagnostic" / "ROI-Diagnostic.pdf"
+            review = root / "02-ROI-Kontrol"
+            report = root / "roi_diagnostic_manifest.csv"
+            with patch.object(roi_reference_stage, "_compare_overlap", return_value={
+                "compatible": None, "matches": 9, "inliers": 4,
+                "median_error_m": None, "p90_error_m": None,
+                "reason": "insufficient background evidence",
+            }):
+                results = roi_reference_stage.run_roi_reference_stage(
+                    geopdf, manifest, output, review, report,
+                    successful_filenames=["RMA.pdf", "APPROACH.pdf"],
+                )
+            statuses = {row["filename"]: row["status"] for row in results}
+            self.assertEqual(statuses["RMA.pdf"], "REVIEW")
+            self.assertEqual(statuses["APPROACH.pdf"], "OK_NO_OVERLAP")
+            with report.open(encoding="utf-8-sig", newline="") as stream:
+                rows = {row["filename"]: row for row in csv.DictReader(stream)}
+            self.assertEqual(rows["RMA.pdf"]["uncertain_count"], "1")
+            self.assertTrue((review / "RMA.pdf").is_file())
+            self.assertTrue((geopdf / "APPROACH.pdf").is_file())
+
     def test_rma_detection_uses_chart_identity_not_banner_token(self):
         rma = {
             "filename": "LTAG_Diagram_FLIP 20-10 RADAR MINIMUM ALTITUDES.pdf",

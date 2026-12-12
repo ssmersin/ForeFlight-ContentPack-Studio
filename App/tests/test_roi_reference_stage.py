@@ -212,7 +212,7 @@ class RoiReferenceStageTests(unittest.TestCase):
             self.assertEqual(rows["RMA.pdf"]["overlap_count"], "0")
             self.assertEqual(rows["APPROACH.pdf"]["review_count"], "0")
 
-    def test_rma_majority_background_consensus_flags_only_local_outlier(self):
+    def test_single_rma_conflict_does_not_exclude_local_chart(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             geopdf = root / "02-GeoPDF"
@@ -255,14 +255,15 @@ class RoiReferenceStageTests(unittest.TestCase):
             self.assertEqual(statuses["RMA.pdf"], "OK")
             self.assertEqual(statuses["A.pdf"], "OK")
             self.assertEqual(statuses["B.pdf"], "OK")
-            self.assertEqual(statuses["C.pdf"], "REVIEW")
+            self.assertEqual(statuses["C.pdf"], "OK")
             self.assertTrue((geopdf / "RMA.pdf").is_file())
             self.assertTrue((geopdf / "A.pdf").is_file())
             self.assertTrue((geopdf / "B.pdf").is_file())
-            self.assertTrue((review / "C.pdf").is_file())
+            self.assertTrue((geopdf / "C.pdf").is_file())
+            self.assertFalse((review / "C.pdf").exists())
             reference = pymupdf.open(output)
             try:
-                self.assertEqual(reference.page_count, 3)
+                self.assertEqual(reference.page_count, 4)
             finally:
                 reference.close()
 

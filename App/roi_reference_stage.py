@@ -4,7 +4,6 @@ import csv
 import json
 import math
 import shutil
-import tempfile
 from pathlib import Path
 
 import cv2
@@ -12,7 +11,6 @@ import numpy as np
 import pymupdf
 from pypdf import PdfReader, PdfWriter
 
-from aerodrome_geopdf import write_geopdf
 
 
 MIN_OVERLAP_RATIO = 0.001
@@ -449,108 +447,60 @@ def _roi_polygon(item: dict) -> list[tuple[float, float]]:
     return [_geo_at(transform, x, y) for x, y in corners]
 
 
-def _crop_fit(transform: dict, roi: pymupdf.Rect) -> dict:
-    lon = np.asarray(transform["lon_coef"], dtype=float).copy()
-    lat = np.asarray(transform["lat_coef"], dtype=float).copy()
-    lon[2] += lon[0] * roi.x0 + lon[1] * roi.y0
-    lat[2] += lat[0] * roi.x0 + lat[1] * roi.y0
-    return {"lon_coef": lon, "lat_coef": lat}
-
-
-def _move_to_review(source: Path, review_dir: Path) -> Path:
-    """Move a review item without deleting an earlier file with the same name."""
-    target = review_dir / source.name
-    if target.exists():
-        index = 1
-        while True:
-            candidate = review_dir / f"{source.stem}.roi-review-{index}{source.suffix}"
-            if not candidate.exists():
-                target = candidate
-                break
-            index += 1
-    shutil.move(str(source), str(target))
-    return target
-
-
-def _assert_roi_visual_identity(source_page: pymupdf.Page, roi: pymupdf.Rect,
-                                output_page: pymupdf.Page, filename: str) -> None:
-    """Reject a cropped page if its visible orientation/content differs from the source ROI.
-
-    PDF page boxes are stored as floating-point values and may be rounded when
-    serialized. At the diagnostic render scale this can produce a one-pixel
-    width/height difference even when the crop is correct. Compare the common
-    raster area and allow only a very small antialiasing tolerance; do not apply
-    any rotation, mirroring, or geometric correction.
-    """
-    matrix = pymupdf.Matrix(1.5, 1.5)
-    source = source_page.get_pixmap(matrix=matrix, clip=roi, alpha=False)
-    output = output_page.get_pixmap(matrix=matrix, alpha=False)
-    if source.n != output.n or abs(source.width - output.width) > 1 or abs(source.height - output.height) > 1:
-        raise ValueError(
-            f"{filename}: ROI çıktı ölçüleri kaynakla uyuşmuyor "
-            f"(source={source.width}x{source.height}, output={output.width}x{output.height})."
-        )
-    width = min(source.width, output.width)
-    height = min(source.height, output.height)
-    source_pixels = np.frombuffer(source.samples, dtype=np.uint8).reshape(source.height, source.width, source.n)[:height, :width]
-    output_pixels = np.frombuffer(output.samples, dtype=np.uint8).reshape(output.height, output.width, output.n)[:height, :width]
-    difference = np.abs(source_pixels.astype(np.int16) - output_pixels.astype(np.int16))
-    changed = float(np.count_nonzero(np.any(difference > 12, axis=2)) / (width * height) * 100.0)
-    if changed > 0.5:
-        raise ValueError(
-            f"{filename}: ROI çıktı görüntüsü kaynak ROI ile aynı değil "
-            f"({changed:.2f}% belirgin piksel farklı). Olası yön/ayna/kırpma bozulması; sayfa reddedildi."
-        )
-
-
 def _write_reference_geopdf(items: list[dict], output_path: Path) -> int:
-    """Write one clipped, independently georeferenced page per accepted ROI."""
+    """Assemble complete source GeoPDF pages without cropping or rewriting them.
+
+    ROI remains a comparison/selection mask only. Each original one-page GeoPDF
+    is appended as-is so its page boxes, visible orientation, and GeoPDF
+    viewport (/VP, /Measure, /LPTS, /GPTS) are preserved.
+    """
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if not items:
         output_path.unlink(missing_ok=True)
         return 0
 
-    with tempfile.TemporaryDirectory(prefix="ffcs_roi_") as temp:
-        temp_dir = Path(temp)
-        writer = PdfWriter()
-        for index, item in enumerate(items, start=1):
-            roi = item["roi"]
-            crop_path = temp_dir / f"roi_{index:04d}.pdf"
-            georef_path = temp_dir / f"roi_{index:04d}_georef.pdf"
-            cropped = pymupdf.open()
-            try:
-                page = cropped.new_page(width=roi.width, height=roi.height)
-                page.show_pdf_page(page.rect, item["doc"], 0, clip=roi)
-                cropped.save(crop_path, garbage=4, deflate=True)
-            finally:
-                cropped.close()
-            write_geopdf(crop_path, georef_path, _crop_fit(item["transform"], roi))
-            writer.append(str(georef_path))
-        with output_path.open("wb") as stream:
-            writer.write(stream)
+    writer = PdfWriter()
+    for item in items:
+        writer.append(str(item["source"]))
+    with output_path.open("wb") as stream:
+        writer.write(stream)
 
     reader = PdfReader(str(output_path), strict=False)
     try:
         if len(reader.pages) != len(items):
-            raise ValueError("Referans GeoPDF sayfa sayısı beklenen ROI sayısıyla uyuşmuyor.")
-        for page in reader.pages:
-            if not page.get("/VP"):
-                raise ValueError("Referans GeoPDF sayfalarından birinde /VP eksik.")
-            measure = page["/VP"][0].get_object()["/Measure"].get_object()
-            if len(measure["/LPTS"]) != 8 or len(measure["/GPTS"]) != 8:
-                raise ValueError("Referans GeoPDF sayfasında LPTS/GPTS doğrulaması başarısız.")
+            raise ValueError("Referans GeoPDF sayfa sayısı beklenen kaynak sayısıyla uyuşmuyor.")
+        for index, page in enumerate(reader.pages, start=1):
+            viewports = page.get("/VP")
+            if not viewports:
+                raise ValueError(f"Referans GeoPDF {index}. sayfasında /VP eksik.")
+            measure = viewports[0].get_object().get("/Measure")
+            if measure is None:
+                raise ValueError(f"Referans GeoPDF {index}. sayfasında /Measure eksik.")
+            measure = measure.get_object()
+            if len(measure.get("/LPTS", [])) != 8 or len(measure.get("/GPTS", [])) != 8:
+                raise ValueError(f"Referans GeoPDF {index}. sayfasında LPTS/GPTS doğrulaması başarısız.")
     finally:
         reader.stream.close()
 
-    # Validate the FINAL merged PDF, not only its temporary per-chart files.
-    # This catches page-level rotation/mirroring introduced during GeoPDF writing
-    # or multi-page assembly before a visually corrupted diagnostic is delivered.
     merged = pymupdf.open(output_path)
     try:
         if merged.page_count != len(items):
-            raise ValueError("Birleştirilmiş ROI PDF sayfa sayısı beklenen değerle uyuşmuyor.")
+            raise ValueError("Birleştirilmiş referans PDF sayfa sayısı beklenen değerle uyuşmuyor.")
         for output_page, item in zip(merged, items):
-            _assert_roi_visual_identity(item["page"], item["roi"], output_page, item["filename"])
+            source_page = item["page"]
+            if (abs(output_page.rect.width - source_page.rect.width) > 0.01
+                    or abs(output_page.rect.height - source_page.rect.height) > 0.01
+                    or output_page.rotation != source_page.rotation):
+                raise ValueError(
+                    f"{item['filename']}: Kaynak sayfa boyutu/yönü birleştirme sırasında değişti."
+                )
+            source_pix = source_page.get_pixmap(alpha=False)
+            output_pix = output_page.get_pixmap(alpha=False)
+            if (source_pix.width, source_pix.height, source_pix.n) != (
+                    output_pix.width, output_pix.height, output_pix.n):
+                raise ValueError(f"{item['filename']}: Tam sayfa raster ölçüleri birleştirme sonrası değişti.")
+            if source_pix.samples != output_pix.samples:
+                raise ValueError(f"{item['filename']}: Kaynak GeoPDF sayfa görüntüsü birleştirme sırasında değişti.")
     finally:
         merged.close()
     return len(items)

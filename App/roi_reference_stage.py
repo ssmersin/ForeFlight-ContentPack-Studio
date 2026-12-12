@@ -722,7 +722,7 @@ def run_roi_reference_stage(
             f"Successful GeoPDF inputs: {len(filenames)}\n"
             f"Reference GeoPDF pages: {page_count}\n"
             f"Moved to ROI review: {len(flagged) + len(invalid)}\n"
-            f"Candidate pairs checked (including non-overlapping RMA): {len(pair_results)}\n"
+            f"Candidate pairs checked (geographic ROI intersections only): {len(pair_results)}\n"
             f"Background matching: text spans and dark overlays excluded; SIFT scale-tolerant matching when available.\n"
             f"Visual match thresholds: >= {MIN_FEATURE_MATCHES} RANSAC inliers, "
             f"inlier ratio >= {MIN_INLIER_RATIO:.0%}, spread >= {MIN_SPREAD_RATIO:.0%}; "

@@ -162,6 +162,16 @@ class RoiReferenceStageTests(unittest.TestCase):
                 reference.close()
 
 
+    def test_radar_minimum_altitudes_diagram_is_rma(self):
+        item = {
+            "filename": "LTAG_Diagram_FLIP 20-10 RADAR MINIMUM ALTITUDES.pdf",
+            "metadata": {
+                "category": "Diagram",
+                "procedure": "RADAR MINIMUM ALTITUDES",
+            },
+        }
+        self.assertTrue(roi_reference_stage._is_rma_item(item))
+
     def test_rma_candidate_is_compared_without_geographic_overlap(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

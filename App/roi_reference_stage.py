@@ -506,6 +506,27 @@ def _write_reference_geopdf(items: list[dict], output_path: Path) -> int:
     return len(items)
 
 
+def _move_to_review(source: Path, review_dir: Path) -> Path:
+    """Move a rejected/invalid GeoPDF to review without overwriting an earlier file.
+
+    A repeated run may produce the same filename in the review folder. Preserve
+    the previous review artifact and add a deterministic numeric suffix instead.
+    """
+    review_dir.mkdir(parents=True, exist_ok=True)
+    destination = review_dir / source.name
+    if destination.exists():
+        stem, suffix = source.stem, source.suffix
+        index = 2
+        while True:
+            candidate = review_dir / f"{stem}__{index}{suffix}"
+            if not candidate.exists():
+                destination = candidate
+                break
+            index += 1
+    shutil.move(str(source), str(destination))
+    return destination
+
+
 def run_roi_reference_stage(
     geopdf_dir: Path,
     roi_manifest_path: Path,

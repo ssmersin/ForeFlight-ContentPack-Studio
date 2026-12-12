@@ -211,6 +211,57 @@ class RoiReferenceStageTests(unittest.TestCase):
             self.assertEqual(rows["RMA.pdf"]["overlap_count"], "0")
             self.assertEqual(rows["APPROACH.pdf"]["review_count"], "0")
 
+    def test_rma_majority_background_consensus_flags_only_local_outlier(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            geopdf = root / "02-GeoPDF"
+            geopdf.mkdir()
+            for name, offset in (
+                ("A.pdf", 0.0), ("B.pdf", 2.0), ("C.pdf", 4.0), ("RMA.pdf", 6.0),
+            ):
+                self._make_geopdf(geopdf / name, longitude_offset=offset)
+            manifest = root / "roi_manifest.json"
+            roi = {"x0": 50, "y0": 40, "x1": 350, "y1": 260}
+            manifest.write_text(json.dumps({
+                name: {"roi": roi, "category": "RMA" if name == "RMA.pdf" else "Approach"}
+                for name in ("A.pdf", "B.pdf", "C.pdf", "RMA.pdf")
+            }), encoding="utf-8")
+            output = root / "02-ROI-Diagnostic" / "ROI-Diagnostic.pdf"
+            review = root / "02-ROI-Kontrol"
+            report = root / "roi_diagnostic_manifest.csv"
+
+            def compare(first, second, _overlap, reference_lat=None):
+                names = {first["filename"], second["filename"]}
+                local = (names - {"RMA.pdf"}).pop()
+                compatible = local in {"A.pdf", "B.pdf"}
+                return {
+                    "compatible": compatible, "matches": 80, "inliers": 65,
+                    "median_error_m": 20.0 if compatible else 220000.0,
+                    "p90_error_m": 45.0 if compatible else 240000.0,
+                    "reason": "test mismatch" if not compatible else "",
+                }
+
+            with patch.object(roi_reference_stage, "_compare_overlap", side_effect=compare):
+                results = roi_reference_stage.run_roi_reference_stage(
+                    geopdf, manifest, output, review, report,
+                    successful_filenames=["A.pdf", "B.pdf", "C.pdf", "RMA.pdf"],
+                )
+
+            statuses = {row["filename"]: row["status"] for row in results}
+            self.assertEqual(statuses["RMA.pdf"], "OK_NO_OVERLAP")
+            self.assertEqual(statuses["A.pdf"], "OK_NO_OVERLAP")
+            self.assertEqual(statuses["B.pdf"], "OK_NO_OVERLAP")
+            self.assertEqual(statuses["C.pdf"], "REVIEW")
+            self.assertTrue((geopdf / "RMA.pdf").is_file())
+            self.assertTrue((geopdf / "A.pdf").is_file())
+            self.assertTrue((geopdf / "B.pdf").is_file())
+            self.assertTrue((review / "C.pdf").is_file())
+            reference = pymupdf.open(output)
+            try:
+                self.assertEqual(reference.page_count, 3)
+            finally:
+                reference.close()
+
     def test_unverified_rma_candidate_is_reviewed_without_demoting_local_chart(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

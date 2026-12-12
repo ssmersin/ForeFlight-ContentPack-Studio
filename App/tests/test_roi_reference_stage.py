@@ -309,6 +309,11 @@ class RoiReferenceStageTests(unittest.TestCase):
             with report.open(encoding="utf-8-sig", newline="") as stream:
                 rows = {row["filename"]: row for row in csv.DictReader(stream)}
             self.assertEqual(rows["RMA.pdf"]["uncertain_count"], "2")
+            self.assertEqual(rows["APPROACH.pdf"]["uncertain_count"], "1")
+            self.assertEqual(rows["APPROACH2.pdf"]["uncertain_count"], "1")
+            summary = (output.parent / "diagnostic_summary.txt").read_text(encoding="utf-8")
+            self.assertIn("Pair outcomes: compatible=1, conflicting=0, indeterminate=2", summary)
+            self.assertIn(">= 12 RANSAC inliers", summary)
             self.assertTrue((review / "RMA.pdf").is_file())
             self.assertTrue((geopdf / "APPROACH.pdf").is_file())
             self.assertTrue((geopdf / "APPROACH2.pdf").is_file())
@@ -412,7 +417,7 @@ class RoiReferenceStageTests(unittest.TestCase):
                     items[0], items[1], overlap, reference_lat
                 )
                 self.assertTrue(result["compatible"], result["reason"])
-                self.assertGreaterEqual(result["inliers"], roi_reference_stage.MIN_FEATURE_MATCHES)
+                self.assertGreaterEqual(result["inliers"], roi_reference_stage.MIN_RANSAC_INLIERS)
                 self.assertLessEqual(result["median_error_m"], roi_reference_stage.MAX_OVERLAP_ERROR_M)
                 self.assertLessEqual(result["p90_error_m"], roi_reference_stage.MAX_OVERLAP_P90_M)
             finally:

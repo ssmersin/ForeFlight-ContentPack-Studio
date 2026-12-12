@@ -577,15 +577,16 @@ def run_roi_reference_stage(
 
         # Once an RMA is supported by consensus, a strong background match with
         # conflicting coordinates is evidence against that local chart.
-        for first, second, _ratio, result in pair_results:
+        items_by_name = {item["filename"]: item for item in items}
+        for first_name, second_name, _ratio, result in pair_results:
             if result["compatible"] is not False:
                 continue
-            first_rma = _is_rma_item(first)
-            second_rma = _is_rma_item(second)
+            first_rma = _is_rma_item(items_by_name[first_name])
+            second_rma = _is_rma_item(items_by_name[second_name])
             if first_rma == second_rma:
                 continue
-            rma_name = first["filename"] if first_rma else second["filename"]
-            local_name = second["filename"] if first_rma else first["filename"]
+            rma_name = first_name if first_rma else second_name
+            local_name = second_name if first_rma else first_name
             if rma_name in accepted_rma_names:
                 local_row = reports[local_name]
                 local_row["review_count"] += 1

@@ -217,22 +217,77 @@ def _render_background_roi(page: pymupdf.Page, roi: pymupdf.Rect):
     return gray, mask, sx, sy
 
 
+def _overlap_polygon_mask(
+    item: dict,
+    overlap_polygon: list[tuple[float, float]],
+    reference_lat: float,
+    image_shape: tuple[int, int],
+    sx: float,
+    sy: float,
+) -> np.ndarray:
+    """Rasterize the shared geographic intersection in this page's ROI pixel space."""
+    mask = np.zeros(image_shape, dtype=np.uint8)
+    if len(overlap_polygon) < 3:
+        return mask
+
+    cosine = max(1e-8, math.cos(math.radians(reference_lat)))
+    page_points = []
+    transform = item["transform"]
+    roi = item["roi"]
+    matrix = np.asarray([
+        [transform["lon_coef"][0], transform["lon_coef"][1]],
+        [transform["lat_coef"][0], transform["lat_coef"][1]],
+    ], dtype=float)
+    if abs(float(np.linalg.det(matrix))) < 1e-15:
+        return mask
+    inverse = np.linalg.inv(matrix)
+    offset = np.asarray([
+        transform["lon_coef"][2], transform["lat_coef"][2],
+    ], dtype=float)
+
+    for east_m, north_m in overlap_polygon:
+        lon = east_m / (111_320.0 * cosine)
+        lat = north_m / 111_320.0
+        page_x, page_y = inverse @ (np.asarray([lon, lat]) - offset)
+        pixel_x = (float(page_x) - roi.x0) / sx
+        pixel_y = (float(page_y) - roi.y0) / sy
+        page_points.append([int(round(pixel_x)), int(round(pixel_y))])
+
+    polygon = np.asarray(page_points, dtype=np.int32).reshape((-1, 1, 2))
+    cv2.fillPoly(mask, [polygon], 255)
+    return mask
+
+
 def _compare_overlap(first: dict, second: dict,
                      overlap_polygon: list[tuple[float, float]] | None = None,
                      reference_lat: float | None = None) -> dict:
-    """Compare stable map background, then test matched points in their GeoRef coordinates.
+    """Compare only the common geographic footprint of two successfully georeferenced ROIs.
 
-    Feature extraction is independent of the geographic intersection: a displaced
-    GeoPDF must still be compared against the chart's actual background. Text and
-    dark procedure lines/RMA rings are excluded before matching.
+    Feature detection, matching, and spatial-spread checks are all restricted to
+    the polygon intersection. Non-overlapping page regions cannot contribute
+    false correspondences. Text and dark chart overlays remain excluded.
     """
-    image_a, mask_a, sx_a, sy_a = _render_background_roi(first["page"], first["roi"])
-    image_b, mask_b, sx_b, sy_b = _render_background_roi(second["page"], second["roi"])
     empty = {"compatible": None, "matches": 0, "inliers": 0,
              "median_error_m": None, "p90_error_m": None,
              "reason": "Arka plan eşleşmesi karar vermek için yetersiz."}
-    if (cv2.countNonZero(mask_a) < max(400, int(mask_a.size * 0.025))
-            or cv2.countNonZero(mask_b) < max(400, int(mask_b.size * 0.025))):
+    if len(overlap_polygon or []) < 3 or reference_lat is None:
+        empty["reason"] = "Karşılaştırılabilir coğrafi ROI kesişimi bulunamadı."
+        return empty
+    image_a, mask_a, sx_a, sy_a = _render_background_roi(first["page"], first["roi"])
+    image_b, mask_b, sx_b, sy_b = _render_background_roi(second["page"], second["roi"])
+    overlap_mask_a = _overlap_polygon_mask(
+        first, overlap_polygon, reference_lat, image_a.shape[:2], sx_a, sy_a
+    )
+    overlap_mask_b = _overlap_polygon_mask(
+        second, overlap_polygon, reference_lat, image_b.shape[:2], sx_b, sy_b
+    )
+    mask_a = cv2.bitwise_and(mask_a, overlap_mask_a)
+    mask_b = cv2.bitwise_and(mask_b, overlap_mask_b)
+    overlap_area_a = float(cv2.countNonZero(overlap_mask_a))
+    overlap_area_b = float(cv2.countNonZero(overlap_mask_b))
+    if (overlap_area_a < 400 or overlap_area_b < 400
+            or cv2.countNonZero(mask_a) < max(100, int(overlap_area_a * 0.025))
+            or cv2.countNonZero(mask_b) < max(100, int(overlap_area_b * 0.025))):
         empty["reason"] = "Karşılaştırılabilir renkli/arazi arka planı yeterli değil."
         return empty
 
@@ -280,9 +335,11 @@ def _compare_overlap(first: dict, second: dict,
 
     spread_a = cv2.contourArea(cv2.convexHull(points_a[inlier_mask].reshape(-1, 1, 2)))
     spread_b = cv2.contourArea(cv2.convexHull(points_b[inlier_mask].reshape(-1, 1, 2)))
+    # Judge feature coverage against the actual shared footprint, not each
+    # page's full ROI; a narrow intersection must not be penalized unfairly.
     spread = min(
-        float(spread_a / max(1.0, image_a.shape[1] * image_a.shape[0])),
-        float(spread_b / max(1.0, image_b.shape[1] * image_b.shape[0])),
+        float(spread_a / max(1.0, overlap_area_a)),
+        float(spread_b / max(1.0, overlap_area_b)),
     )
     if spread < MIN_SPREAD_RATIO:
         return {
@@ -503,11 +560,9 @@ def run_roi_reference_stage(
                 area_a = abs(_signed_area(projected_a))
                 area_b = abs(_signed_area(projected_b))
                 ratio = overlap_area / max(1.0, min(area_a, area_b))
-                # Normal chart pairs require geographic overlap. RMA pages are
-                # deliberately compared even without overlap because their GeoRef
-                # may be displaced and their coverage/scale is often much broader.
-                rma_candidate = _is_rma_item(first) or _is_rma_item(second)
-                if ratio < MIN_OVERLAP_RATIO and not rma_candidate:
+                # Every pair, including RMA, must share a real geographic
+                # footprint. Never compare unrelated pages merely because one is RMA.
+                if ratio < MIN_OVERLAP_RATIO:
                     continue
                 result = _compare_overlap(first, second, overlap, reference_lat)
                 pair_results.append((first["filename"], second["filename"], ratio, result))

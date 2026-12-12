@@ -7,6 +7,7 @@ on:
       - "App/roi_reference_stage.py"
       - "App/tests/**"
       - "requirements.txt"
+      - "README.md"
       - ".github/workflows/roi-rma-regression.yml"
   workflow_dispatch:
 

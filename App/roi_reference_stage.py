@@ -255,6 +255,15 @@ def _compare_overlap(first: dict, second: dict,
         "reason": reason, "inlier_ratio": inlier_ratio, "spread_ratio": spread,
     }
 
+def _is_rma_item(item: dict) -> bool:
+    """RMA sheets are broad-area references and must not be gated by GeoRef overlap."""
+    metadata = item.get("metadata") or {}
+    category = str(metadata.get("category", "")).strip().upper()
+    procedure = str(metadata.get("procedure", "")).strip().upper()
+    filename = str(item.get("filename", "")).upper()
+    return category == "RMA" or procedure == "RMA" or "RMA" in filename
+
+
 def _roi_polygon(item: dict) -> list[tuple[float, float]]:
     roi, transform = item["roi"], item["transform"]
     corners = [
@@ -347,7 +356,7 @@ def run_roi_reference_stage(
         report_csv_path.parent.mkdir(parents=True, exist_ok=True)
         with report_csv_path.open("w", newline="", encoding="utf-8-sig") as stream:
             csv.writer(stream).writerow((
-                "filename", "status", "overlap_count", "compatible_count",
+                "filename", "status", "candidate_count", "overlap_count", "compatible_count",
                 "review_count", "overlap_partners", "pair_metrics", "review_reasons",
             ))
         summary_path = reference_pdf_path.parent / "diagnostic_summary.txt"
@@ -394,14 +403,14 @@ def run_roi_reference_stage(
                 raise ValueError("GeoPDF BBox ile sayfa ölçüleri uyuşmuyor.")
             item = {
                 "filename": filename, "source": source, "doc": doc, "page": page,
-                "roi": roi, "transform": transform,
+                "roi": roi, "transform": transform, "metadata": record,
             }
             item["geo_polygon"] = _roi_polygon(item)
             item["doc_closed"] = False
             items.append(item)
             reports[filename] = {
                 "filename": filename, "status": "OK", "overlap_count": 0,
-                "compatible_count": 0, "review_count": 0,
+                "candidate_count": 0, "compatible_count": 0, "review_count": 0,
                 "partners": [], "reasons": [], "pair_metrics": [],
             }
         except Exception as exc:
@@ -430,13 +439,19 @@ def run_roi_reference_stage(
                 area_a = abs(_signed_area(projected_a))
                 area_b = abs(_signed_area(projected_b))
                 ratio = overlap_area / max(1.0, min(area_a, area_b))
-                if ratio < MIN_OVERLAP_RATIO:
+                # Normal chart pairs require geographic overlap. RMA pages are
+                # deliberately compared even without overlap because their GeoRef
+                # may be displaced and their coverage/scale is often much broader.
+                rma_candidate = _is_rma_item(first) or _is_rma_item(second)
+                if ratio < MIN_OVERLAP_RATIO and not rma_candidate:
                     continue
                 result = _compare_overlap(first, second, overlap, reference_lat)
                 pair_results.append((first["filename"], second["filename"], ratio, result))
                 for name in (first["filename"], second["filename"]):
                     row = reports[name]
-                    row["overlap_count"] += 1
+                    row["candidate_count"] += 1
+                    if ratio >= MIN_OVERLAP_RATIO:
+                        row["overlap_count"] += 1
                     partner = second["filename"] if name == first["filename"] else first["filename"]
                     row["partners"].append(partner)
                     row["pair_metrics"].append(
@@ -509,13 +524,13 @@ def run_roi_reference_stage(
         with report_csv_path.open("w", newline="", encoding="utf-8-sig") as stream:
             writer = csv.writer(stream)
             writer.writerow((
-                "filename", "status", "overlap_count", "compatible_count",
+                "filename", "status", "candidate_count", "overlap_count", "compatible_count",
                 "review_count", "overlap_partners", "pair_metrics", "review_reasons",
             ))
             for filename in filenames:
                 row = reports[filename]
                 writer.writerow((
-                    filename, row["status"], row["overlap_count"],
+                    filename, row["status"], row["candidate_count"], row["overlap_count"],
                     row["compatible_count"], row["review_count"],
                     " | ".join(row["partners"]), " | ".join(row["pair_metrics"]),
                     " | ".join(row["reasons"]),
@@ -526,7 +541,7 @@ def run_roi_reference_stage(
             f"Successful GeoPDF inputs: {len(filenames)}\n"
             f"Reference GeoPDF pages: {page_count}\n"
             f"Moved to ROI review: {len(flagged) + len(invalid)}\n"
-            f"Overlapping pairs checked: {len(pair_results)}\n"
+            f"Candidate pairs checked (including non-overlapping RMA): {len(pair_results)}\n"
             f"Visual match thresholds: >= {MIN_FEATURE_MATCHES} RANSAC inliers, "
             f"inlier ratio >= {MIN_INLIER_RATIO:.0%}, spread >= {MIN_SPREAD_RATIO:.0%}; "
             f"GeoRef median <= {MAX_OVERLAP_ERROR_M:.0f} m, P90 <= {MAX_OVERLAP_P90_M:.0f} m\\n",

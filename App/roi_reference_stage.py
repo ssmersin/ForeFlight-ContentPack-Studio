@@ -17,6 +17,7 @@ from aerodrome_geopdf import write_geopdf
 
 MIN_OVERLAP_RATIO = 0.001
 MIN_FEATURE_MATCHES = 30
+MIN_RANSAC_INLIERS = 12
 MAX_OVERLAP_ERROR_M = 250.0
 MAX_OVERLAP_P90_M = 500.0
 MIN_INLIER_RATIO = 0.20
@@ -325,22 +326,31 @@ def _compare_overlap(first: dict, second: dict,
     inlier_mask = inlier_mask.ravel().astype(bool)
     inlier_matches = [match for match, keep in zip(good, inlier_mask) if keep]
     inlier_ratio = len(inlier_matches) / max(1, len(good))
-    if len(inlier_matches) < MIN_FEATURE_MATCHES or inlier_ratio < MIN_INLIER_RATIO:
-        empty["matches"], empty["inliers"] = len(good), len(inlier_matches)
-        empty["reason"] = (
-            f"Arka plan eşleşme uzlaşısı zayıf: {len(inlier_matches)}/{len(good)} "
-            f"geometrik iç-uyum ({inlier_ratio:.0%})."
-        )
-        return empty
 
-    spread_a = cv2.contourArea(cv2.convexHull(points_a[inlier_mask].reshape(-1, 1, 2)))
-    spread_b = cv2.contourArea(cv2.convexHull(points_b[inlier_mask].reshape(-1, 1, 2)))
+    # Keep spatial coverage visible even when a pair falls below the acceptance floor.
+    if len(inlier_matches) >= 3:
+        spread_a = cv2.contourArea(cv2.convexHull(points_a[inlier_mask].reshape(-1, 1, 2)))
+        spread_b = cv2.contourArea(cv2.convexHull(points_b[inlier_mask].reshape(-1, 1, 2)))
+        spread = min(
+            float(spread_a / max(1.0, overlap_area_a)),
+            float(spread_b / max(1.0, overlap_area_b)),
+        )
+    else:
+        spread = 0.0
+
+    if len(inlier_matches) < MIN_RANSAC_INLIERS or inlier_ratio < MIN_INLIER_RATIO:
+        return {
+            "compatible": None, "matches": len(good), "inliers": len(inlier_matches),
+            "median_error_m": None, "p90_error_m": None,
+            "reason": (
+                f"Arka plan eşleşme uzlaşısı zayıf: {len(inlier_matches)}/{len(good)} "
+                f"geometrik iç-uyum ({inlier_ratio:.0%})."
+            ),
+            "inlier_ratio": inlier_ratio, "spread_ratio": spread,
+        }
+
     # Judge feature coverage against the actual shared footprint, not each
     # page's full ROI; a narrow intersection must not be penalized unfairly.
-    spread = min(
-        float(spread_a / max(1.0, overlap_area_a)),
-        float(spread_b / max(1.0, overlap_area_b)),
-    )
     if spread < MIN_SPREAD_RATIO:
         return {
             "compatible": None, "matches": len(good), "inliers": len(inlier_matches),
@@ -594,7 +604,8 @@ def run_roi_reference_stage(
                             row["review_count"] += 1
                             if first_rma == second_rma:
                                 row["reasons"].append(f"{partner}: {result['reason']}")
-                    elif is_rma:
+                    else:
+                        # Record inconclusive comparisons for every chart type.
                         row["uncertain_count"] += 1
 
         # Decide per page, not by a maximum clique over overlap-connected components.
@@ -723,8 +734,12 @@ def run_roi_reference_stage(
             f"Reference GeoPDF pages: {page_count}\n"
             f"Moved to ROI review: {len(flagged) + len(invalid)}\n"
             f"Candidate pairs checked (geographic ROI intersections only): {len(pair_results)}\n"
+            f"Pair outcomes: compatible={sum(1 for _, _, _, result in pair_results if result['compatible'] is True)}, "
+            f"conflicting={sum(1 for _, _, _, result in pair_results if result['compatible'] is False)}, "
+            f"indeterminate={sum(1 for _, _, _, result in pair_results if result['compatible'] is None)}\n"
             f"Background matching: text spans and dark overlays excluded; SIFT scale-tolerant matching when available.\n"
-            f"Visual match thresholds: >= {MIN_FEATURE_MATCHES} RANSAC inliers, "
+            f"Visual match thresholds: >= {MIN_FEATURE_MATCHES} descriptor matches, "
+            f">= {MIN_RANSAC_INLIERS} RANSAC inliers, "
             f"inlier ratio >= {MIN_INLIER_RATIO:.0%}, spread >= {MIN_SPREAD_RATIO:.0%}; "
             f"GeoRef median <= {MAX_OVERLAP_ERROR_M:.0f} m, P90 <= {MAX_OVERLAP_P90_M:.0f} m\\n",
             encoding="utf-8",

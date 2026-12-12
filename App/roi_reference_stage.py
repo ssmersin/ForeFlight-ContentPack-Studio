@@ -532,11 +532,13 @@ def run_roi_reference_stage(
                     if result["compatible"] is True:
                         row["compatible_count"] += 1
                     elif result["compatible"] is False:
-                        # A mixed RMA/local-chart pair provides evidence about the
-                        # RMA candidate only; it must not condemn the local chart.
+                        # A mixed RMA/local-chart pair contributes to RMA consensus.
+                        # The local chart is reviewed only if the RMA is independently
+                        # supported by a majority of its strong background matches.
                         if not (first_rma != second_rma and not is_rma):
                             row["review_count"] += 1
-                            row["reasons"].append(f"{partner}: {result['reason']}")
+                            if first_rma == second_rma:
+                                row["reasons"].append(f"{partner}: {result['reason']}")
                     elif is_rma:
                         row["uncertain_count"] += 1
 
@@ -545,29 +547,64 @@ def run_roi_reference_stage(
         # Only a geometrically strong visual match can accept or condemn a pair;
         # weak/no visual evidence remains REVIEW-neutral.
         accepted_names: set[str] = set()
+        accepted_rma_names: set[str] = set()
+
+        # First establish which RMA sheets are independently supported.
+        # A single contradictory chart must not outweigh several consistent
+        # background matches; ties and unsupported candidates remain REVIEW.
         for item in items:
+            if not _is_rma_item(item):
+                continue
             name = item["filename"]
             row = reports[name]
-            if _is_rma_item(item):
-                # An RMA becomes an accepted reference only when independent
-                # background evidence supports it without a contradictory match.
-                if row["compatible_count"] > 0 and row["review_count"] == 0:
-                    accepted_names.add(name)
+            if row["compatible_count"] > 0 and row["compatible_count"] > row["review_count"]:
+                accepted_names.add(name)
+                accepted_rma_names.add(name)
+            else:
+                flagged.add(name)
+                if row["review_count"] > 0:
+                    row["reasons"].append(
+                        "RMA arka planı için güçlü eşleşmeler çelişkili; bağımsız referans uzlaşısı oluşmadı."
+                    )
+                elif row["candidate_count"] == 0:
+                    row["reasons"].append(
+                        "RMA için karşılaştırılabilir başka başarılı GeoPDF bulunamadı."
+                    )
                 else:
-                    flagged.add(name)
-                    if row["review_count"] > 0:
-                        row["reasons"].append(
-                            "RMA arka planı ile eşleşen chartların GeoRef koordinatları çelişiyor."
-                        )
-                    elif row["candidate_count"] == 0:
-                        row["reasons"].append(
-                            "RMA için karşılaştırılabilir başka başarılı GeoPDF bulunamadı."
-                        )
-                    else:
-                        row["reasons"].append(
-                            "RMA için yeterli güvenilir arka plan eşleşmesi bulunamadı; manuel kontrol gerekli."
-                        )
-            elif row["compatible_count"] > 0:
+                    row["reasons"].append(
+                        "RMA için yeterli güvenilir arka plan eşleşmesi bulunamadı; manuel kontrol gerekli."
+                    )
+
+        # Once an RMA is supported by consensus, a strong background match with
+        # conflicting coordinates is evidence against that local chart.
+        for first, second, _ratio, result in pair_results:
+            if result["compatible"] is not False:
+                continue
+            first_rma = _is_rma_item(first)
+            second_rma = _is_rma_item(second)
+            if first_rma == second_rma:
+                continue
+            rma_name = first["filename"] if first_rma else second["filename"]
+            local_name = second["filename"] if first_rma else first["filename"]
+            if rma_name in accepted_rma_names:
+                local_row = reports[local_name]
+                local_row["review_count"] += 1
+                local_row["reasons"].append(
+                    f"{rma_name}: bağımsız RMA arka planı eşleşti ancak GeoRef koordinatları uyuşmadı."
+                )
+                flagged.add(local_name)
+
+        # Preserve the existing local-chart group consensus: a consistent local
+        # pair can accept its members, but an accepted RMA can independently flag
+        # a local page whose matched background coordinates disagree.
+        for item in items:
+            name = item["filename"]
+            if _is_rma_item(item):
+                continue
+            row = reports[name]
+            if name in flagged:
+                continue
+            if row["compatible_count"] > 0:
                 accepted_names.add(name)
             elif row["review_count"] > 0:
                 flagged.add(name)

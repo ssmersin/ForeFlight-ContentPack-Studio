@@ -613,7 +613,7 @@ def run_roi_reference_stage(
             writer = csv.writer(stream)
             writer.writerow((
                 "filename", "status", "candidate_count", "overlap_count", "compatible_count",
-                "review_count", "overlap_partners", "pair_metrics", "review_reasons",
+                "review_count", "uncertain_count", "overlap_partners", "pair_metrics", "review_reasons",
             ))
             for filename in filenames:
                 row = reports[filename]

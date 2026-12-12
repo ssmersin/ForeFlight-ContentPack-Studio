@@ -172,7 +172,7 @@ class RoiReferenceStageTests(unittest.TestCase):
         }
         self.assertTrue(roi_reference_stage._is_rma_item(item))
 
-    def test_rma_candidate_is_compared_without_geographic_overlap(self):
+    def test_rma_candidate_without_geographic_overlap_is_not_compared(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             geopdf = root / "02-GeoPDF"
@@ -198,7 +198,7 @@ class RoiReferenceStageTests(unittest.TestCase):
                     geopdf, manifest, output, review, report,
                     successful_filenames=["RMA.pdf", "APPROACH.pdf"],
                 )
-            compare.assert_called_once()
+            compare.assert_not_called()
             statuses = {row["filename"]: row["status"] for row in results}
             self.assertEqual(statuses["RMA.pdf"], "REVIEW")
             self.assertEqual(statuses["APPROACH.pdf"], "OK_NO_OVERLAP")
@@ -207,7 +207,7 @@ class RoiReferenceStageTests(unittest.TestCase):
             self.assertFalse((review / "APPROACH.pdf").exists())
             with report.open(encoding="utf-8-sig", newline="") as stream:
                 rows = {row["filename"]: row for row in csv.DictReader(stream)}
-            self.assertEqual(rows["RMA.pdf"]["candidate_count"], "1")
+            self.assertEqual(rows["RMA.pdf"]["candidate_count"], "0")
             self.assertEqual(rows["RMA.pdf"]["overlap_count"], "0")
             self.assertEqual(rows["APPROACH.pdf"]["review_count"], "0")
 
@@ -217,7 +217,7 @@ class RoiReferenceStageTests(unittest.TestCase):
             geopdf = root / "02-GeoPDF"
             geopdf.mkdir()
             for name, offset in (
-                ("A.pdf", 0.0), ("B.pdf", 2.0), ("C.pdf", 4.0), ("RMA.pdf", 6.0),
+                ("A.pdf", 0.0), ("B.pdf", 0.0001), ("C.pdf", 0.0002), ("RMA.pdf", 0.0003),
             ):
                 self._make_geopdf(geopdf / name, longitude_offset=offset)
             manifest = root / "roi_manifest.json"
@@ -232,8 +232,11 @@ class RoiReferenceStageTests(unittest.TestCase):
 
             def compare(first, second, _overlap, reference_lat=None):
                 names = {first["filename"], second["filename"]}
-                local = (names - {"RMA.pdf"}).pop()
-                compatible = local in {"A.pdf", "B.pdf"}
+                if "RMA.pdf" not in names:
+                    compatible = True
+                else:
+                    local = (names - {"RMA.pdf"}).pop()
+                    compatible = local in {"A.pdf", "B.pdf"}
                 return {
                     "compatible": compatible, "matches": 80, "inliers": 65,
                     "median_error_m": 20.0 if compatible else 220000.0,
@@ -384,7 +387,15 @@ class RoiReferenceStageTests(unittest.TestCase):
                 })
 
             try:
-                result = roi_reference_stage._compare_overlap(items[0], items[1])
+                reference_lat = sum(
+                    lat for item in items for _lon, lat in item["geo_polygon"]
+                ) / 8
+                projected_a = roi_reference_stage._project_polygon(items[0]["geo_polygon"], reference_lat)
+                projected_b = roi_reference_stage._project_polygon(items[1]["geo_polygon"], reference_lat)
+                overlap = roi_reference_stage._clip_polygon(projected_a, projected_b)
+                result = roi_reference_stage._compare_overlap(
+                    items[0], items[1], overlap, reference_lat
+                )
                 self.assertTrue(result["compatible"], result["reason"])
                 self.assertGreaterEqual(result["inliers"], roi_reference_stage.MIN_FEATURE_MATCHES)
                 self.assertLessEqual(result["median_error_m"], roi_reference_stage.MAX_OVERLAP_ERROR_M)

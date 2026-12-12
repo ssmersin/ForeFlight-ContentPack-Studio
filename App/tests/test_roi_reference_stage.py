@@ -251,9 +251,9 @@ class RoiReferenceStageTests(unittest.TestCase):
                 )
 
             statuses = {row["filename"]: row["status"] for row in results}
-            self.assertEqual(statuses["RMA.pdf"], "OK_NO_OVERLAP")
-            self.assertEqual(statuses["A.pdf"], "OK_NO_OVERLAP")
-            self.assertEqual(statuses["B.pdf"], "OK_NO_OVERLAP")
+            self.assertEqual(statuses["RMA.pdf"], "OK")
+            self.assertEqual(statuses["A.pdf"], "OK")
+            self.assertEqual(statuses["B.pdf"], "OK")
             self.assertEqual(statuses["C.pdf"], "REVIEW")
             self.assertTrue((geopdf / "RMA.pdf").is_file())
             self.assertTrue((geopdf / "A.pdf").is_file())
@@ -270,34 +270,48 @@ class RoiReferenceStageTests(unittest.TestCase):
             root = Path(temp)
             geopdf = root / "02-GeoPDF"
             geopdf.mkdir()
-            self._make_geopdf(geopdf / "RMA.pdf")
-            self._make_geopdf(geopdf / "APPROACH.pdf", longitude_offset=2.0)
+            for name, offset in (
+                ("RMA.pdf", 0.0), ("APPROACH.pdf", 0.0001), ("APPROACH2.pdf", 0.0002),
+            ):
+                self._make_geopdf(geopdf / name, longitude_offset=offset)
             manifest = root / "roi_manifest.json"
             roi = {"x0": 50, "y0": 40, "x1": 350, "y1": 260}
             manifest.write_text(json.dumps({
                 "RMA.pdf": {"roi": roi, "category": "RMA"},
                 "APPROACH.pdf": {"roi": roi, "category": "Approach"},
+                "APPROACH2.pdf": {"roi": roi, "category": "Approach"},
             }), encoding="utf-8")
             output = root / "02-ROI-Diagnostic" / "ROI-Diagnostic.pdf"
             review = root / "02-ROI-Kontrol"
             report = root / "roi_diagnostic_manifest.csv"
-            with patch.object(roi_reference_stage, "_compare_overlap", return_value={
-                "compatible": None, "matches": 9, "inliers": 4,
-                "median_error_m": None, "p90_error_m": None,
-                "reason": "insufficient background evidence",
-            }):
+
+            def compare(first, second, _overlap, reference_lat=None):
+                if "RMA.pdf" in {first["filename"], second["filename"]}:
+                    return {
+                        "compatible": None, "matches": 9, "inliers": 4,
+                        "median_error_m": None, "p90_error_m": None,
+                        "reason": "insufficient background evidence",
+                    }
+                return {
+                    "compatible": True, "matches": 45, "inliers": 38,
+                    "median_error_m": 20.0, "p90_error_m": 45.0, "reason": "",
+                }
+
+            with patch.object(roi_reference_stage, "_compare_overlap", side_effect=compare):
                 results = roi_reference_stage.run_roi_reference_stage(
                     geopdf, manifest, output, review, report,
-                    successful_filenames=["RMA.pdf", "APPROACH.pdf"],
+                    successful_filenames=["RMA.pdf", "APPROACH.pdf", "APPROACH2.pdf"],
                 )
             statuses = {row["filename"]: row["status"] for row in results}
             self.assertEqual(statuses["RMA.pdf"], "REVIEW")
-            self.assertEqual(statuses["APPROACH.pdf"], "OK_NO_OVERLAP")
+            self.assertEqual(statuses["APPROACH.pdf"], "OK")
+            self.assertEqual(statuses["APPROACH2.pdf"], "OK")
             with report.open(encoding="utf-8-sig", newline="") as stream:
                 rows = {row["filename"]: row for row in csv.DictReader(stream)}
-            self.assertEqual(rows["RMA.pdf"]["uncertain_count"], "1")
+            self.assertEqual(rows["RMA.pdf"]["uncertain_count"], "2")
             self.assertTrue((review / "RMA.pdf").is_file())
             self.assertTrue((geopdf / "APPROACH.pdf").is_file())
+            self.assertTrue((geopdf / "APPROACH2.pdf").is_file())
 
     def test_rma_detection_uses_chart_identity_not_banner_token(self):
         rma = {
@@ -385,6 +399,7 @@ class RoiReferenceStageTests(unittest.TestCase):
                     "roi": roi,
                     "transform": roi_reference_stage._geo_transform(target),
                 })
+                items[-1]["geo_polygon"] = roi_reference_stage._roi_polygon(items[-1])
 
             try:
                 reference_lat = sum(

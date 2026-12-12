@@ -87,15 +87,13 @@ class RoiReferenceStageTests(unittest.TestCase):
                 rows = list(csv.DictReader(stream))
             self.assertEqual({row["status"] for row in rows}, {"OK"})
 
-    def test_reference_geopdf_preserves_roi_pixels_without_rotation_or_mirroring(self):
+    def test_reference_geopdf_appends_complete_source_page_without_crop(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             source = root / "asymmetric_source.pdf"
             geopdf = root / "asymmetric.pdf"
             doc = pymupdf.open()
             page = doc.new_page(width=400, height=300)
-            # Unequal corner labels and a diagonal make 180-degree rotation,
-            # horizontal mirroring, and vertical mirroring unambiguous.
             page.insert_text((28, 42), "TOP LEFT", fontsize=18, color=(1, 0, 0))
             page.insert_text((265, 270), "BOTTOM RIGHT", fontsize=18, color=(0, 0, 1))
             page.draw_line((45, 55), (355, 245), color=(0, 0.6, 0), width=3)
@@ -109,12 +107,12 @@ class RoiReferenceStageTests(unittest.TestCase):
             write_geopdf(source, geopdf, fit)
             source_doc = pymupdf.open(geopdf)
             try:
-                roi = pymupdf.Rect(35, 30, 365, 285)
                 item = {
                     "filename": geopdf.name,
+                    "source": geopdf,
                     "doc": source_doc,
                     "page": source_doc[0],
-                    "roi": roi,
+                    "roi": pymupdf.Rect(35, 30, 365, 285),
                     "transform": roi_reference_stage._geo_transform(geopdf),
                 }
                 output = root / "ROI-Diagnostic.pdf"
@@ -122,8 +120,12 @@ class RoiReferenceStageTests(unittest.TestCase):
                 merged = pymupdf.open(output)
                 try:
                     self.assertEqual(merged.page_count, 1)
-                    roi_reference_stage._assert_roi_visual_identity(
-                        item["page"], roi, merged[0], geopdf.name
+                    self.assertAlmostEqual(merged[0].rect.width, source_doc[0].rect.width, places=2)
+                    self.assertAlmostEqual(merged[0].rect.height, source_doc[0].rect.height, places=2)
+                    self.assertEqual(merged[0].rotation, source_doc[0].rotation)
+                    self.assertEqual(
+                        merged[0].get_pixmap(alpha=False).samples,
+                        source_doc[0].get_pixmap(alpha=False).samples,
                     )
                 finally:
                     merged.close()

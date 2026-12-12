@@ -472,6 +472,35 @@ def _move_to_review(source: Path, review_dir: Path) -> Path:
     return target
 
 
+def _assert_roi_visual_identity(source_page: pymupdf.Page, roi: pymupdf.Rect,
+                                output_page: pymupdf.Page, filename: str) -> None:
+    """Reject a cropped page if its visible pixels differ from the source ROI.
+
+    This is deliberately a visual-only check: it does not rotate, mirror, rescale,
+    or otherwise "correct" the chart. The ROI is rendered in the source page's
+    coordinate space and compared with the corresponding output page.
+    """
+    matrix = pymupdf.Matrix(1.5, 1.5)
+    source = source_page.get_pixmap(matrix=matrix, clip=roi, alpha=False)
+    output = output_page.get_pixmap(matrix=matrix, alpha=False)
+    if (source.width, source.height, source.n) != (output.width, output.height, output.n):
+        raise ValueError(
+            f"{filename}: ROI çıktı ölçüleri kaynakla uyuşmuyor "
+            f"(source={source.width}x{source.height}, output={output.width}x{output.height})."
+        )
+    source_pixels = np.frombuffer(source.samples, dtype=np.uint8)
+    output_pixels = np.frombuffer(output.samples, dtype=np.uint8)
+    if not np.array_equal(source_pixels, output_pixels):
+        difference = np.abs(source_pixels.astype(np.int16) - output_pixels.astype(np.int16))
+        changed = float(np.count_nonzero(np.any(
+            difference.reshape(-1, source.n) != 0, axis=1
+        )) / (source.width * source.height) * 100.0)
+        raise ValueError(
+            f"{filename}: ROI çıktı görüntüsü kaynak ROI ile aynı değil "
+            f"({changed:.2f}% piksel farklı). Olası yön/ayna/kırpma bozulması; sayfa reddedildi."
+        )
+
+
 def _write_reference_geopdf(items: list[dict], output_path: Path) -> int:
     """Write one clipped, independently georeferenced page per accepted ROI."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -510,6 +539,18 @@ def _write_reference_geopdf(items: list[dict], output_path: Path) -> int:
                 raise ValueError("Referans GeoPDF sayfasında LPTS/GPTS doğrulaması başarısız.")
     finally:
         reader.stream.close()
+
+    # Validate the FINAL merged PDF, not only its temporary per-chart files.
+    # This catches page-level rotation/mirroring introduced during GeoPDF writing
+    # or multi-page assembly before a visually corrupted diagnostic is delivered.
+    merged = pymupdf.open(output_path)
+    try:
+        if merged.page_count != len(items):
+            raise ValueError("Birleştirilmiş ROI PDF sayfa sayısı beklenen değerle uyuşmuyor.")
+        for output_page, item in zip(merged, items):
+            _assert_roi_visual_identity(item["page"], item["roi"], output_page, item["filename"])
+    finally:
+        merged.close()
     return len(items)
 
 

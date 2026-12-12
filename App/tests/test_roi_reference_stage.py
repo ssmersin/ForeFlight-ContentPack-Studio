@@ -161,5 +161,39 @@ class RoiReferenceStageTests(unittest.TestCase):
             finally:
                 reference.close()
 
+
+    def test_rma_candidate_is_compared_without_geographic_overlap(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            geopdf = root / "02-GeoPDF"
+            geopdf.mkdir()
+            for name, offset in (("RMA.pdf", 0.0), ("APPROACH.pdf", 2.0)):
+                self._make_geopdf(geopdf / name, longitude_offset=offset)
+            manifest = root / "roi_manifest.json"
+            roi = {"x0": 50, "y0": 40, "x1": 350, "y1": 260}
+            manifest.write_text(json.dumps({
+                "RMA.pdf": {"roi": roi, "category": "RMA"},
+                "APPROACH.pdf": {"roi": roi, "category": "Approach"},
+            }), encoding="utf-8")
+            output = root / "02-ROI-Diagnostic" / "ROI-Diagnostic.pdf"
+            review = root / "02-ROI-Kontrol"
+            report = root / "roi_diagnostic_manifest.csv"
+            mocked = {
+                "compatible": False, "matches": 45, "inliers": 38,
+                "median_error_m": 220000.0, "p90_error_m": 240000.0,
+                "reason": "test mismatch",
+            }
+            with patch.object(roi_reference_stage, "_compare_overlap", return_value=mocked) as compare:
+                results = roi_reference_stage.run_roi_reference_stage(
+                    geopdf, manifest, output, review, report,
+                    successful_filenames=["RMA.pdf", "APPROACH.pdf"],
+                )
+            compare.assert_called_once()
+            self.assertEqual({row["status"] for row in results}, {"REVIEW"})
+            with report.open(encoding="utf-8-sig", newline="") as stream:
+                rows = {row["filename"]: row for row in csv.DictReader(stream)}
+            self.assertEqual(rows["RMA.pdf"]["candidate_count"], "1")
+            self.assertEqual(rows["RMA.pdf"]["overlap_count"], "0")
+
 if __name__ == "__main__":
     unittest.main()

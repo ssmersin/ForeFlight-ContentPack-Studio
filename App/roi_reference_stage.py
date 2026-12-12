@@ -375,7 +375,7 @@ def run_roi_reference_stage(
             invalid.append((filename, "Başarılı GeoPDF dosyası bulunamadı."))
             reports[filename] = {
                 "filename": filename, "status": "REVIEW", "overlap_count": 0,
-                "compatible_count": 0, "review_count": 0,
+                "candidate_count": 0, "compatible_count": 0, "review_count": 0,
                 "partners": [], "reasons": ["Başarılı GeoPDF dosyası bulunamadı."],
                 "pair_metrics": [],
             }
@@ -419,7 +419,7 @@ def run_roi_reference_stage(
             invalid.append((filename, f"{type(exc).__name__}: {exc}"))
             reports[filename] = {
                 "filename": filename, "status": "REVIEW", "overlap_count": 0,
-                "compatible_count": 0, "review_count": 0,
+                "candidate_count": 0, "compatible_count": 0, "review_count": 0,
                 "partners": [], "reasons": [f"{type(exc).__name__}: {exc}"],
                 "pair_metrics": [],
             }

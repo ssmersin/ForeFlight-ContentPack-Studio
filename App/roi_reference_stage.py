@@ -161,77 +161,135 @@ def _distance_m(a: tuple[float, float], b: tuple[float, float]) -> float:
     return 6_371_000.0 * 2.0 * math.asin(min(1.0, math.sqrt(h)))
 
 
-def _render_roi(page: pymupdf.Page, roi: pymupdf.Rect):
+def _background_pixel_mask(rgb: np.ndarray) -> np.ndarray:
+    """Keep colored/tonal terrain pixels; suppress dark procedure overlays and blank paper."""
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    saturation = hsv[:, :, 1]
+    value = hsv[:, :, 2]
+    colored = (saturation >= 14) & (value >= 105)
+    pale_tonal = (saturation >= 7) & (value >= 145) & (value <= 247)
+    mask = np.where(colored | pale_tonal, 255, 0).astype(np.uint8)
+
+    # Low-saturation scans: retain textured mid-tones, never the complete page.
+    if cv2.countNonZero(mask) < max(400, int(mask.size * 0.025)):
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        local_detail = cv2.Laplacian(gray, cv2.CV_32F, ksize=3)
+        textured = (gray >= 115) & (gray <= 242) & (np.abs(local_detail) >= 3.0)
+        mask = np.where(textured, 255, 0).astype(np.uint8)
+    return mask
+
+
+def _mask_text_regions(page: pymupdf.Page, roi: pymupdf.Rect,
+                       mask: np.ndarray, sx: float, sy: float) -> None:
+    """Exclude PDF text spans so labels cannot become geographic background features."""
+    try:
+        blocks = page.get_text("dict").get("blocks", [])
+    except Exception:
+        return
+    height, width = mask.shape[:2]
+    for block in blocks:
+        for line in block.get("lines", []):
+            for span in line.get("spans", []):
+                bbox = span.get("bbox")
+                if not bbox or len(bbox) != 4:
+                    continue
+                x0 = max(0, int(math.floor((float(bbox[0]) - roi.x0 - 2.0) / sx)))
+                y0 = max(0, int(math.floor((float(bbox[1]) - roi.y0 - 2.0) / sy)))
+                x1 = min(width, int(math.ceil((float(bbox[2]) - roi.x0 + 2.0) / sx)))
+                y1 = min(height, int(math.ceil((float(bbox[3]) - roi.y0 + 2.0) / sy)))
+                if x1 > x0 and y1 > y0:
+                    cv2.rectangle(mask, (x0, y0), (x1, y1), 0, thickness=-1)
+
+
+def _render_background_roi(page: pymupdf.Page, roi: pymupdf.Rect):
+    """Render stable map-background texture, excluding text and dark chart overlays."""
     scale = 1.5
     pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=roi, alpha=False)
-    image = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+    rgb = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
     if pix.n == 4:
-        image = cv2.cvtColor(image, cv2.COLOR_RGBA2GRAY)
-    else:
-        image = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
-    return image, roi.width / pix.width, roi.height / pix.height
+        rgb = cv2.cvtColor(rgb, cv2.COLOR_RGBA2RGB)
+    elif pix.n == 1:
+        rgb = cv2.cvtColor(rgb, cv2.COLOR_GRAY2RGB)
+    mask = _background_pixel_mask(rgb)
+    sx, sy = roi.width / pix.width, roi.height / pix.height
+    _mask_text_regions(page, roi, mask, sx, sy)
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    return gray, mask, sx, sy
 
 
 def _compare_overlap(first: dict, second: dict,
                      overlap_polygon: list[tuple[float, float]] | None = None,
                      reference_lat: float | None = None) -> dict:
-    """Match the complete chart ROIs, then test whether matched image locations agree geographically.
+    """Compare stable map background, then test matched points in their GeoRef coordinates.
 
-    Do not crop feature detection to the GeoPDF intersection: a misplaced GeoPDF
-    is precisely what this stage must detect. The overlap polygon is retained in
-    the signature for compatibility with callers, but is not used to filter matches.
+    Feature extraction is independent of the geographic intersection: a displaced
+    GeoPDF must still be compared against the chart's actual background. Text and
+    dark procedure lines/RMA rings are excluded before matching.
     """
-    image_a, sx_a, sy_a = _render_roi(first["page"], first["roi"])
-    image_b, sx_b, sy_b = _render_roi(second["page"], second["roi"])
-    orb = cv2.ORB_create(nfeatures=9000, scaleFactor=1.15, nlevels=10,
-                         edgeThreshold=15, patchSize=31, fastThreshold=10)
-    key_a, desc_a = orb.detectAndCompute(image_a, None)
-    key_b, desc_b = orb.detectAndCompute(image_b, None)
+    image_a, mask_a, sx_a, sy_a = _render_background_roi(first["page"], first["roi"])
+    image_b, mask_b, sx_b, sy_b = _render_background_roi(second["page"], second["roi"])
     empty = {"compatible": None, "matches": 0, "inliers": 0,
              "median_error_m": None, "p90_error_m": None,
-             "reason": "Görüntü eşleşmesi karar vermek için yetersiz."}
-    if desc_a is None or desc_b is None or len(key_a) < MIN_FEATURE_MATCHES or len(key_b) < MIN_FEATURE_MATCHES:
+             "reason": "Arka plan eşleşmesi karar vermek için yetersiz."}
+    if (cv2.countNonZero(mask_a) < max(400, int(mask_a.size * 0.025))
+            or cv2.countNonZero(mask_b) < max(400, int(mask_b.size * 0.025))):
+        empty["reason"] = "Karşılaştırılabilir renkli/arazi arka planı yeterli değil."
         return empty
 
-    matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
+    # SIFT tolerates different map scales much better than the previous ORB-only path.
+    if hasattr(cv2, "SIFT_create"):
+        detector = cv2.SIFT_create(nfeatures=9000, contrastThreshold=0.025,
+                                   edgeThreshold=12, sigma=1.2)
+        norm, ratio_threshold = cv2.NORM_L2, 0.76
+    else:
+        detector = cv2.ORB_create(nfeatures=9000, scaleFactor=1.15, nlevels=12,
+                                  edgeThreshold=15, patchSize=31, fastThreshold=8)
+        norm, ratio_threshold = cv2.NORM_HAMMING, 0.80
+
+    key_a, desc_a = detector.detectAndCompute(image_a, mask_a)
+    key_b, desc_b = detector.detectAndCompute(image_b, mask_b)
+    if (desc_a is None or desc_b is None
+            or len(key_a) < MIN_FEATURE_MATCHES or len(key_b) < MIN_FEATURE_MATCHES):
+        return empty
+
+    matcher = cv2.BFMatcher(norm)
     pairs = matcher.knnMatch(desc_a, desc_b, k=2)
     good = [m for pair in pairs if len(pair) == 2
-            for m, n in [pair] if m.distance < 0.80 * n.distance]
+            for m, n in [pair] if m.distance < ratio_threshold * n.distance]
     if len(good) < MIN_FEATURE_MATCHES:
         empty["matches"] = len(good)
         return empty
 
     points_a = np.float32([key_a[m.queryIdx].pt for m in good])
     points_b = np.float32([key_b[m.trainIdx].pt for m in good])
-    homography, mask = cv2.findHomography(points_a, points_b, cv2.RANSAC, 5.0)
-    if homography is None or mask is None:
+    homography, inlier_mask = cv2.findHomography(points_a, points_b, cv2.RANSAC, 5.0)
+    if homography is None or inlier_mask is None:
         empty["matches"] = len(good)
-        empty["reason"] = "Görsel eşleşmeler tek bir geometrik dönüşümle doğrulanamadı."
+        empty["reason"] = "Arka plan eşleşmeleri tek bir geometrik dönüşümle doğrulanamadı."
         return empty
-    inlier_mask = mask.ravel().astype(bool)
+    inlier_mask = inlier_mask.ravel().astype(bool)
     inlier_matches = [match for match, keep in zip(good, inlier_mask) if keep]
     inlier_ratio = len(inlier_matches) / max(1, len(good))
     if len(inlier_matches) < MIN_FEATURE_MATCHES or inlier_ratio < MIN_INLIER_RATIO:
-        empty["matches"] = len(good)
-        empty["inliers"] = len(inlier_matches)
+        empty["matches"], empty["inliers"] = len(good), len(inlier_matches)
         empty["reason"] = (
-            f"Görsel eşleşme uzlaşısı zayıf: {len(inlier_matches)}/{len(good)} "
+            f"Arka plan eşleşme uzlaşısı zayıf: {len(inlier_matches)}/{len(good)} "
             f"geometrik iç-uyum ({inlier_ratio:.0%})."
         )
         return empty
 
-    # Reject matches concentrated in a tiny symbol/title region.
-    spread_a = np.ptp(points_a[inlier_mask], axis=0)
-    spread_b = np.ptp(points_b[inlier_mask], axis=0)
+    spread_a = cv2.contourArea(cv2.convexHull(points_a[inlier_mask].reshape(-1, 1, 2)))
+    spread_b = cv2.contourArea(cv2.convexHull(points_b[inlier_mask].reshape(-1, 1, 2)))
     spread = min(
-        float(spread_a[0] * spread_a[1] / max(1.0, image_a.shape[1] * image_a.shape[0])),
-        float(spread_b[0] * spread_b[1] / max(1.0, image_b.shape[1] * image_b.shape[0])),
+        float(spread_a / max(1.0, image_a.shape[1] * image_a.shape[0])),
+        float(spread_b / max(1.0, image_b.shape[1] * image_b.shape[0])),
     )
     if spread < MIN_SPREAD_RATIO:
         return {
             "compatible": None, "matches": len(good), "inliers": len(inlier_matches),
             "median_error_m": None, "p90_error_m": None,
-            "reason": f"Eşleşmeler haritaya yeterince dağılmıyor (alan oranı {spread:.1%}).",
+            "reason": f"Arka plan eşleşmeleri yeterince geniş alana dağılmıyor (alan oranı {spread:.1%}).",
+            "inlier_ratio": inlier_ratio, "spread_ratio": spread,
         }
 
     errors = []
@@ -246,7 +304,7 @@ def _compare_overlap(first: dict, second: dict,
     p90_error = float(np.percentile(errors, 90))
     compatible = median_error <= MAX_OVERLAP_ERROR_M and p90_error <= MAX_OVERLAP_P90_M
     reason = "" if compatible else (
-        "Görsel olarak eşleşen harita noktalarının GeoRef koordinatları uyuşmuyor: "
+        "Eşleşen sabit arka plan noktalarının GeoRef koordinatları uyuşmuyor: "
         f"{len(inlier_matches)} iç-uyum, medyan {median_error:.1f} m, P90 {p90_error:.1f} m."
     )
     return {
@@ -255,18 +313,18 @@ def _compare_overlap(first: dict, second: dict,
         "reason": reason, "inlier_ratio": inlier_ratio, "spread_ratio": spread,
     }
 
+
 def _is_rma_item(item: dict) -> bool:
-    """RMA sheets are broad-area references and must not be gated by GeoRef overlap."""
+    """Identify RMA sheets from chart metadata, not a loose filename token."""
     metadata = item.get("metadata") or {}
     category = str(metadata.get("category", "")).strip().upper()
-    procedure = str(metadata.get("procedure", "")).strip().upper()
-    filename = str(item.get("filename", "")).upper()
+    procedure = " ".join(str(metadata.get("procedure", "")).strip().upper().split())
+    filename = " ".join(str(item.get("filename", "")).upper().split())
     return (
         category == "RMA"
         or procedure == "RMA"
-        or procedure.startswith("RADAR MINIMUM ALTITUDES")
-        or "RADAR MINIMUM ALTITUDES" in filename
-        or "RMA" in filename
+        or procedure.startswith("RADAR MINIMUM ALTITUDE")
+        or "RADAR MINIMUM ALTITUDE" in filename
     )
 
 
@@ -363,7 +421,7 @@ def run_roi_reference_stage(
         with report_csv_path.open("w", newline="", encoding="utf-8-sig") as stream:
             csv.writer(stream).writerow((
                 "filename", "status", "candidate_count", "overlap_count", "compatible_count",
-                "review_count", "overlap_partners", "pair_metrics", "review_reasons",
+                "review_count", "uncertain_count", "overlap_partners", "pair_metrics", "review_reasons",
             ))
         summary_path = reference_pdf_path.parent / "diagnostic_summary.txt"
         summary_path.write_text(
@@ -381,7 +439,7 @@ def run_roi_reference_stage(
             invalid.append((filename, "Başarılı GeoPDF dosyası bulunamadı."))
             reports[filename] = {
                 "filename": filename, "status": "REVIEW", "overlap_count": 0,
-                "candidate_count": 0, "compatible_count": 0, "review_count": 0,
+                "candidate_count": 0, "compatible_count": 0, "review_count": 0, "uncertain_count": 0,
                 "partners": [], "reasons": ["Başarılı GeoPDF dosyası bulunamadı."],
                 "pair_metrics": [],
             }
@@ -416,7 +474,7 @@ def run_roi_reference_stage(
             items.append(item)
             reports[filename] = {
                 "filename": filename, "status": "OK", "overlap_count": 0,
-                "candidate_count": 0, "compatible_count": 0, "review_count": 0,
+                "candidate_count": 0, "compatible_count": 0, "review_count": 0, "uncertain_count": 0,
                 "partners": [], "reasons": [], "pair_metrics": [],
             }
         except Exception as exc:
@@ -425,7 +483,7 @@ def run_roi_reference_stage(
             invalid.append((filename, f"{type(exc).__name__}: {exc}"))
             reports[filename] = {
                 "filename": filename, "status": "REVIEW", "overlap_count": 0,
-                "candidate_count": 0, "compatible_count": 0, "review_count": 0,
+                "candidate_count": 0, "compatible_count": 0, "review_count": 0, "uncertain_count": 0,
                 "partners": [], "reasons": [f"{type(exc).__name__}: {exc}"],
                 "pair_metrics": [],
             }
@@ -453,12 +511,16 @@ def run_roi_reference_stage(
                     continue
                 result = _compare_overlap(first, second, overlap, reference_lat)
                 pair_results.append((first["filename"], second["filename"], ratio, result))
-                for name in (first["filename"], second["filename"]):
+                first_name, second_name = first["filename"], second["filename"]
+                first_rma, second_rma = _is_rma_item(first), _is_rma_item(second)
+                for name, partner, is_rma in (
+                    (first_name, second_name, first_rma),
+                    (second_name, first_name, second_rma),
+                ):
                     row = reports[name]
                     row["candidate_count"] += 1
                     if ratio >= MIN_OVERLAP_RATIO:
                         row["overlap_count"] += 1
-                    partner = second["filename"] if name == first["filename"] else first["filename"]
                     row["partners"].append(partner)
                     row["pair_metrics"].append(
                         f"{partner}: overlap={ratio:.1%}, matches={result['matches']}, "
@@ -470,10 +532,13 @@ def run_roi_reference_stage(
                     if result["compatible"] is True:
                         row["compatible_count"] += 1
                     elif result["compatible"] is False:
-                        row["review_count"] += 1
-                        row["reasons"].append(
-                            f"{second['filename'] if name == first['filename'] else first['filename']}: {result['reason']}"
-                        )
+                        # A mixed RMA/local-chart pair provides evidence about the
+                        # RMA candidate only; it must not condemn the local chart.
+                        if not (first_rma != second_rma and not is_rma):
+                            row["review_count"] += 1
+                            row["reasons"].append(f"{partner}: {result['reason']}")
+                    elif is_rma:
+                        row["uncertain_count"] += 1
 
         # Decide per page, not by a maximum clique over overlap-connected components.
         # A broad RMA sheet must not bridge otherwise unrelated local chart groups.
@@ -483,7 +548,26 @@ def run_roi_reference_stage(
         for item in items:
             name = item["filename"]
             row = reports[name]
-            if row["compatible_count"] > 0:
+            if _is_rma_item(item):
+                # An RMA becomes an accepted reference only when independent
+                # background evidence supports it without a contradictory match.
+                if row["compatible_count"] > 0 and row["review_count"] == 0:
+                    accepted_names.add(name)
+                else:
+                    flagged.add(name)
+                    if row["review_count"] > 0:
+                        row["reasons"].append(
+                            "RMA arka planı ile eşleşen chartların GeoRef koordinatları çelişiyor."
+                        )
+                    elif row["candidate_count"] == 0:
+                        row["reasons"].append(
+                            "RMA için karşılaştırılabilir başka başarılı GeoPDF bulunamadı."
+                        )
+                    else:
+                        row["reasons"].append(
+                            "RMA için yeterli güvenilir arka plan eşleşmesi bulunamadı; manuel kontrol gerekli."
+                        )
+            elif row["compatible_count"] > 0:
                 accepted_names.add(name)
             elif row["review_count"] > 0:
                 flagged.add(name)
@@ -491,13 +575,11 @@ def run_roi_reference_stage(
                     "Güçlü görsel eşleşme bulundu ancak eşleşen noktaların GeoRef koordinatları uyuşmadı."
                 )
             elif row["overlap_count"] == 0:
-                # No comparison partner is not evidence of a bad GeoRef.
                 accepted_names.add(name)
             else:
-                # Overlap exists but visual evidence is insufficient to judge.
                 flagged.add(name)
                 row["reasons"].append(
-                    "Coğrafi örtüşme var ancak güvenilir görsel eşleşme üretilemedi; manuel kontrol gerekli."
+                    "Coğrafi örtüşme var ancak güvenilir arka plan eşleşmesi üretilemedi; manuel kontrol gerekli."
                 )
 
         accepted = [item for item in items if item["filename"] in accepted_names]
@@ -537,7 +619,7 @@ def run_roi_reference_stage(
                 row = reports[filename]
                 writer.writerow((
                     filename, row["status"], row["candidate_count"], row["overlap_count"],
-                    row["compatible_count"], row["review_count"],
+                    row["compatible_count"], row["review_count"], row["uncertain_count"],
                     " | ".join(row["partners"]), " | ".join(row["pair_metrics"]),
                     " | ".join(row["reasons"]),
                 ))
@@ -548,6 +630,7 @@ def run_roi_reference_stage(
             f"Reference GeoPDF pages: {page_count}\n"
             f"Moved to ROI review: {len(flagged) + len(invalid)}\n"
             f"Candidate pairs checked (including non-overlapping RMA): {len(pair_results)}\n"
+            f"Background matching: text spans and dark overlays excluded; SIFT scale-tolerant matching when available.\n"
             f"Visual match thresholds: >= {MIN_FEATURE_MATCHES} RANSAC inliers, "
             f"inlier ratio >= {MIN_INLIER_RATIO:.0%}, spread >= {MIN_SPREAD_RATIO:.0%}; "
             f"GeoRef median <= {MAX_OVERLAP_ERROR_M:.0f} m, P90 <= {MAX_OVERLAP_P90_M:.0f} m\\n",

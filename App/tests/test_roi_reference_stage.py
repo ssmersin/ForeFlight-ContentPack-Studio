@@ -87,7 +87,7 @@ class RoiReferenceStageTests(unittest.TestCase):
                 rows = list(csv.DictReader(stream))
             self.assertEqual({row["status"] for row in rows}, {"OK"})
 
-    def test_incompatible_overlap_moves_both_ambiguous_pages_to_review(self):
+    def test_single_pair_conflict_keeps_both_pages_provisional(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             geopdf = root / "02-GeoPDF"
@@ -111,12 +111,12 @@ class RoiReferenceStageTests(unittest.TestCase):
                     geopdf, manifest, output, review, report,
                     successful_filenames=["A.pdf", "B.pdf"],
                 )
-            self.assertEqual({row["status"] for row in results}, {"REVIEW"})
-            self.assertTrue((review / "A.pdf").is_file())
-            self.assertTrue((review / "B.pdf").is_file())
-            self.assertFalse((geopdf / "A.pdf").exists())
-            self.assertFalse((geopdf / "B.pdf").exists())
-            self.assertFalse(output.exists())
+            self.assertEqual({row["status"] for row in results}, {"OK"})
+            self.assertTrue((geopdf / "A.pdf").is_file())
+            self.assertTrue((geopdf / "B.pdf").is_file())
+            self.assertFalse((review / "A.pdf").exists())
+            self.assertFalse((review / "B.pdf").exists())
+            self.assertTrue(output.is_file())
 
 
     def test_group_consensus_keeps_consistent_pair_and_reviews_outlier(self):
@@ -200,10 +200,11 @@ class RoiReferenceStageTests(unittest.TestCase):
                 )
             compare.assert_not_called()
             statuses = {row["filename"]: row["status"] for row in results}
-            self.assertEqual(statuses["RMA.pdf"], "REVIEW")
+            self.assertEqual(statuses["RMA.pdf"], "OK_NO_OVERLAP")
             self.assertEqual(statuses["APPROACH.pdf"], "OK_NO_OVERLAP")
-            self.assertTrue((review / "RMA.pdf").is_file())
+            self.assertTrue((geopdf / "RMA.pdf").is_file())
             self.assertTrue((geopdf / "APPROACH.pdf").is_file())
+            self.assertFalse((review / "RMA.pdf").exists())
             self.assertFalse((review / "APPROACH.pdf").exists())
             with report.open(encoding="utf-8-sig", newline="") as stream:
                 rows = {row["filename"]: row for row in csv.DictReader(stream)}
@@ -303,7 +304,7 @@ class RoiReferenceStageTests(unittest.TestCase):
                     successful_filenames=["RMA.pdf", "APPROACH.pdf", "APPROACH2.pdf"],
                 )
             statuses = {row["filename"]: row["status"] for row in results}
-            self.assertEqual(statuses["RMA.pdf"], "REVIEW")
+            self.assertEqual(statuses["RMA.pdf"], "OK")
             self.assertEqual(statuses["APPROACH.pdf"], "OK")
             self.assertEqual(statuses["APPROACH2.pdf"], "OK")
             with report.open(encoding="utf-8-sig", newline="") as stream:
@@ -314,7 +315,8 @@ class RoiReferenceStageTests(unittest.TestCase):
             summary = (output.parent / "diagnostic_summary.txt").read_text(encoding="utf-8")
             self.assertIn("Pair outcomes: compatible=1, conflicting=0, indeterminate=2", summary)
             self.assertIn(">= 12 RANSAC inliers", summary)
-            self.assertTrue((review / "RMA.pdf").is_file())
+            self.assertTrue((geopdf / "RMA.pdf").is_file())
+            self.assertFalse((review / "RMA.pdf").exists())
             self.assertTrue((geopdf / "APPROACH.pdf").is_file())
             self.assertTrue((geopdf / "APPROACH2.pdf").is_file())
 
@@ -423,6 +425,20 @@ class RoiReferenceStageTests(unittest.TestCase):
             finally:
                 for item in items:
                     item["doc"].close()
+
+    def test_aerodrome_diagram_detection_and_geometry_mask(self):
+        item = {"filename": "LTAC_Aerodrome Diagram.pdf", "metadata": {"category": "Diagram"}}
+        self.assertTrue(roi_reference_stage._is_aerodrome_diagram(item))
+        doc = pymupdf.open()
+        try:
+            page = doc.new_page(width=120, height=100)
+            page.draw_rect(page.rect, color=(1, 1, 1), fill=(1, 1, 1))
+            page.draw_line((15, 50), (105, 50), color=(0, 0, 0), width=2)
+            roi = pymupdf.Rect(0, 0, 120, 100)
+            _gray, mask, sx, sy = roi_reference_stage._render_geometry_roi(page, roi)
+            self.assertEqual(int(mask[int(50 / sy), int(60 / sx)]), 255)
+        finally:
+            doc.close()
 
     def test_text_span_regions_are_removed_from_background_mask(self):
         doc = pymupdf.open()

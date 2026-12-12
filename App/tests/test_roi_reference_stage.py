@@ -239,7 +239,7 @@ class RoiReferenceStageTests(unittest.TestCase):
             page.draw_rect(page.rect, color=(0.75, 0.65, 0.5), fill=(0.75, 0.65, 0.5))
             page.insert_text((20, 45), "TACAN RWY 31R", fontsize=12, color=(0, 0, 0))
             roi = pymupdf.Rect(0, 0, 120, 100)
-            _gray, mask, _sx, _sy = roi_reference_stage._render_background_roi(page, roi)
+            _gray, mask, sx, sy = roi_reference_stage._render_background_roi(page, roi)
             spans = [
                 span for block in page.get_text("dict")["blocks"]
                 for line in block.get("lines", [])
@@ -247,7 +247,7 @@ class RoiReferenceStageTests(unittest.TestCase):
             ]
             self.assertTrue(spans)
             x0, y0, x1, y1 = spans[0]["bbox"]
-            cx, cy = int((x0 + x1) / 2), int((y0 + y1) / 2)
+            cx, cy = int(((x0 + x1) / 2) / sx), int(((y0 + y1) / 2) / sy)
             self.assertEqual(int(mask[cy, cx]), 0)
         finally:
             doc.close()

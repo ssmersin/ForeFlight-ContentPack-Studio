@@ -507,5 +507,25 @@ class RoiReferenceStageTests(unittest.TestCase):
             doc.close()
 
 
+    def test_move_to_review_preserves_existing_file_on_name_collision(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source_dir = root / "02-GeoPDF"
+            review_dir = root / "02-ROI-Kontrol"
+            source_dir.mkdir()
+            review_dir.mkdir()
+            source = source_dir / "CHART.pdf"
+            original_review = review_dir / "CHART.pdf"
+            source.write_bytes(b"new source")
+            original_review.write_bytes(b"previous review")
+
+            destination = roi_reference_stage._move_to_review(source, review_dir)
+
+            self.assertEqual(destination, review_dir / "CHART__2.pdf")
+            self.assertFalse(source.exists())
+            self.assertEqual(original_review.read_bytes(), b"previous review")
+            self.assertEqual(destination.read_bytes(), b"new source")
+
+
 if __name__ == "__main__":
     unittest.main()

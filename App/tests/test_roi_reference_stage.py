@@ -199,11 +199,59 @@ class RoiReferenceStageTests(unittest.TestCase):
                     successful_filenames=["RMA.pdf", "APPROACH.pdf"],
                 )
             compare.assert_called_once()
-            self.assertEqual({row["status"] for row in results}, {"REVIEW"})
+            statuses = {row["filename"]: row["status"] for row in results}
+            self.assertEqual(statuses["RMA.pdf"], "REVIEW")
+            self.assertEqual(statuses["APPROACH.pdf"], "OK_NO_OVERLAP")
+            self.assertTrue((review / "RMA.pdf").is_file())
+            self.assertTrue((geopdf / "APPROACH.pdf").is_file())
+            self.assertFalse((review / "APPROACH.pdf").exists())
             with report.open(encoding="utf-8-sig", newline="") as stream:
                 rows = {row["filename"]: row for row in csv.DictReader(stream)}
             self.assertEqual(rows["RMA.pdf"]["candidate_count"], "1")
             self.assertEqual(rows["RMA.pdf"]["overlap_count"], "0")
+            self.assertEqual(rows["APPROACH.pdf"]["review_count"], "0")
+
+    def test_rma_detection_uses_chart_identity_not_banner_token(self):
+        rma = {
+            "filename": "LTAG_Diagram_FLIP 20-10 RADAR MINIMUM ALTITUDES.pdf",
+            "metadata": {"category": "Diagram", "procedure": "RADAR MINIMUM ALTITUDES"},
+        }
+        approach = {
+            "filename": "LTBT_Approach_FLIP 3-3 TACAN RWY 31R.pdf",
+            "metadata": {"category": "Approach", "procedure": "TACAN RWY 31R"},
+        }
+        self.assertTrue(roi_reference_stage._is_rma_item(rma))
+        self.assertFalse(roi_reference_stage._is_rma_item(approach))
+
+    def test_background_pixel_mask_excludes_dark_overlays_and_white_paper(self):
+        rgb = np.full((100, 100, 3), (205, 175, 145), dtype=np.uint8)
+        rgb[45:55, :] = (12, 12, 12)
+        rgb[:10, :10] = (255, 255, 255)
+        mask = roi_reference_stage._background_pixel_mask(rgb)
+        self.assertEqual(int(mask[20, 20]), 255)
+        self.assertEqual(int(mask[50, 50]), 0)
+        self.assertEqual(int(mask[5, 5]), 0)
+
+    def test_text_span_regions_are_removed_from_background_mask(self):
+        doc = pymupdf.open()
+        try:
+            page = doc.new_page(width=120, height=100)
+            page.draw_rect(page.rect, color=(0.75, 0.65, 0.5), fill=(0.75, 0.65, 0.5))
+            page.insert_text((20, 45), "TACAN RWY 31R", fontsize=12, color=(0, 0, 0))
+            roi = pymupdf.Rect(0, 0, 120, 100)
+            _gray, mask, _sx, _sy = roi_reference_stage._render_background_roi(page, roi)
+            spans = [
+                span for block in page.get_text("dict")["blocks"]
+                for line in block.get("lines", [])
+                for span in line.get("spans", [])
+            ]
+            self.assertTrue(spans)
+            x0, y0, x1, y1 = spans[0]["bbox"]
+            cx, cy = int((x0 + x1) / 2), int((y0 + y1) / 2)
+            self.assertEqual(int(mask[cy, cx]), 0)
+        finally:
+            doc.close()
+
 
 if __name__ == "__main__":
     unittest.main()

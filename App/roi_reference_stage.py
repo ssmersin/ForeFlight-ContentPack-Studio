@@ -474,30 +474,32 @@ def _move_to_review(source: Path, review_dir: Path) -> Path:
 
 def _assert_roi_visual_identity(source_page: pymupdf.Page, roi: pymupdf.Rect,
                                 output_page: pymupdf.Page, filename: str) -> None:
-    """Reject a cropped page if its visible pixels differ from the source ROI.
+    """Reject a cropped page if its visible orientation/content differs from the source ROI.
 
-    This is deliberately a visual-only check: it does not rotate, mirror, rescale,
-    or otherwise "correct" the chart. The ROI is rendered in the source page's
-    coordinate space and compared with the corresponding output page.
+    PDF page boxes are stored as floating-point values and may be rounded when
+    serialized. At the diagnostic render scale this can produce a one-pixel
+    width/height difference even when the crop is correct. Compare the common
+    raster area and allow only a very small antialiasing tolerance; do not apply
+    any rotation, mirroring, or geometric correction.
     """
     matrix = pymupdf.Matrix(1.5, 1.5)
     source = source_page.get_pixmap(matrix=matrix, clip=roi, alpha=False)
     output = output_page.get_pixmap(matrix=matrix, alpha=False)
-    if (source.width, source.height, source.n) != (output.width, output.height, output.n):
+    if source.n != output.n or abs(source.width - output.width) > 1 or abs(source.height - output.height) > 1:
         raise ValueError(
             f"{filename}: ROI çıktı ölçüleri kaynakla uyuşmuyor "
             f"(source={source.width}x{source.height}, output={output.width}x{output.height})."
         )
-    source_pixels = np.frombuffer(source.samples, dtype=np.uint8)
-    output_pixels = np.frombuffer(output.samples, dtype=np.uint8)
-    if not np.array_equal(source_pixels, output_pixels):
-        difference = np.abs(source_pixels.astype(np.int16) - output_pixels.astype(np.int16))
-        changed = float(np.count_nonzero(np.any(
-            difference.reshape(-1, source.n) != 0, axis=1
-        )) / (source.width * source.height) * 100.0)
+    width = min(source.width, output.width)
+    height = min(source.height, output.height)
+    source_pixels = np.frombuffer(source.samples, dtype=np.uint8).reshape(source.height, source.width, source.n)[:height, :width]
+    output_pixels = np.frombuffer(output.samples, dtype=np.uint8).reshape(output.height, output.width, output.n)[:height, :width]
+    difference = np.abs(source_pixels.astype(np.int16) - output_pixels.astype(np.int16))
+    changed = float(np.count_nonzero(np.any(difference > 12, axis=2)) / (width * height) * 100.0)
+    if changed > 0.5:
         raise ValueError(
             f"{filename}: ROI çıktı görüntüsü kaynak ROI ile aynı değil "
-            f"({changed:.2f}% piksel farklı). Olası yön/ayna/kırpma bozulması; sayfa reddedildi."
+            f"({changed:.2f}% belirgin piksel farklı). Olası yön/ayna/kırpma bozulması; sayfa reddedildi."
         )
 
 

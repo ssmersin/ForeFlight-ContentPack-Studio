@@ -202,6 +202,24 @@ def _mask_text_regions(page: pymupdf.Page, roi: pymupdf.Rect,
                     cv2.rectangle(mask, (x0, y0), (x1, y1), 0, thickness=-1)
 
 
+def _render_geometry_roi(page: pymupdf.Page, roi: pymupdf.Rect):
+    """Render dark geometric chart features such as runways and taxiways."""
+    scale = 1.5
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=roi, alpha=False)
+    rgb = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+    if pix.n == 4:
+        rgb = cv2.cvtColor(rgb, cv2.COLOR_RGBA2RGB)
+    elif pix.n == 1:
+        rgb = cv2.cvtColor(rgb, cv2.COLOR_GRAY2RGB)
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    dark = (gray <= 150).astype(np.uint8) * 255
+    edges = cv2.Canny(gray, 45, 135)
+    mask = cv2.bitwise_or(dark, edges)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)))
+    sx, sy = roi.width / pix.width, roi.height / pix.height
+    _mask_text_regions(page, roi, mask, sx, sy)
+    return gray, mask, sx, sy
+
 def _render_background_roi(page: pymupdf.Page, roi: pymupdf.Rect):
     """Render stable map-background texture, excluding text and dark chart overlays."""
     scale = 1.5
@@ -274,8 +292,12 @@ def _compare_overlap(first: dict, second: dict,
     if len(overlap_polygon or []) < 3 or reference_lat is None:
         empty["reason"] = "Karşılaştırılabilir coğrafi ROI kesişimi bulunamadı."
         return empty
-    image_a, mask_a, sx_a, sy_a = _render_background_roi(first["page"], first["roi"])
-    image_b, mask_b, sx_b, sy_b = _render_background_roi(second["page"], second["roi"])
+    if _is_aerodrome_diagram(first) or _is_aerodrome_diagram(second):
+        image_a, mask_a, sx_a, sy_a = _render_geometry_roi(first["page"], first["roi"])
+        image_b, mask_b, sx_b, sy_b = _render_geometry_roi(second["page"], second["roi"])
+    else:
+        image_a, mask_a, sx_a, sy_a = _render_background_roi(first["page"], first["roi"])
+        image_b, mask_b, sx_b, sy_b = _render_background_roi(second["page"], second["roi"])
     overlap_mask_a = _overlap_polygon_mask(
         first, overlap_polygon, reference_lat, image_a.shape[:2], sx_a, sy_a
     )
@@ -379,6 +401,29 @@ def _compare_overlap(first: dict, second: dict,
         "median_error_m": median_error, "p90_error_m": p90_error,
         "reason": reason, "inlier_ratio": inlier_ratio, "spread_ratio": spread,
     }
+
+
+def _is_aerodrome_diagram(item: dict) -> bool:
+    """Recognize aerodrome diagrams from chart metadata or filename."""
+    metadata = item.get("metadata") or {}
+    category = " ".join(str(metadata.get("category", "")).upper().split())
+    procedure = " ".join(str(metadata.get("procedure", "")).upper().split())
+    filename = " ".join(str(item.get("filename", "")).upper().replace("_", " ").split())
+    combined = f"{category} {procedure} {filename}"
+    return "AERODROME DIAGRAM" in combined or "AIRPORT DIAGRAM" in combined
+
+
+def _independence_key(item: dict) -> str:
+    """Collapse repeated pages from the same chart family into one vote."""
+    metadata = item.get("metadata") or {}
+    explicit = metadata.get("chart_family") or metadata.get("family_id") or metadata.get("source_chart")
+    if explicit:
+        return str(explicit).strip().casefold()
+    category = " ".join(str(metadata.get("category", "")).casefold().split())
+    procedure = " ".join(str(metadata.get("procedure", "")).casefold().split())
+    if category or procedure:
+        return f"{category}|{procedure}"
+    return Path(str(item.get("filename", ""))).stem.casefold()
 
 
 def _is_rma_item(item: dict) -> bool:
@@ -608,83 +653,46 @@ def run_roi_reference_stage(
                         # Record inconclusive comparisons for every chart type.
                         row["uncertain_count"] += 1
 
-        # Decide per page, not by a maximum clique over overlap-connected components.
-        # A broad RMA sheet must not bridge otherwise unrelated local chart groups.
-        # Only a geometrically strong visual match can accept or condemn a pair;
-        # weak/no visual evidence remains REVIEW-neutral.
-        accepted_names: set[str] = set()
-        accepted_rma_names: set[str] = set()
-
-        # First establish which RMA sheets are independently supported.
-        # A single contradictory chart must not outweigh several consistent
-        # background matches; ties and unsupported candidates remain REVIEW.
-        for item in items:
-            if not _is_rma_item(item):
-                continue
-            name = item["filename"]
-            row = reports[name]
-            if row["compatible_count"] > 0 and row["compatible_count"] > row["review_count"]:
-                accepted_names.add(name)
-                accepted_rma_names.add(name)
-            else:
-                flagged.add(name)
-                if row["review_count"] > 0:
-                    row["reasons"].append(
-                        "RMA arka planı için güçlü eşleşmeler çelişkili; bağımsız referans uzlaşısı oluşmadı."
-                    )
-                elif row["candidate_count"] == 0:
-                    row["reasons"].append(
-                        "RMA için karşılaştırılabilir başka başarılı GeoPDF bulunamadı."
-                    )
-                else:
-                    row["reasons"].append(
-                        "RMA için yeterli güvenilir arka plan eşleşmesi bulunamadı; manuel kontrol gerekli."
-                    )
-
-        # Once an RMA is supported by consensus, a strong background match with
-        # conflicting coordinates is evidence against that local chart.
+        # Provisional inclusion: weak or indeterminate evidence is neutral.
+        # Exclude only when at least two independent chart families strongly conflict.
         items_by_name = {item["filename"]: item for item in items}
+        conflict_support = {item["filename"]: set() for item in items}
+        conflict_partners = {item["filename"]: [] for item in items}
         for first_name, second_name, _ratio, result in pair_results:
             if result["compatible"] is not False:
                 continue
-            first_rma = _is_rma_item(items_by_name[first_name])
-            second_rma = _is_rma_item(items_by_name[second_name])
-            if first_rma == second_rma:
-                continue
-            rma_name = first_name if first_rma else second_name
-            local_name = second_name if first_rma else first_name
-            if rma_name in accepted_rma_names:
-                local_row = reports[local_name]
-                local_row["review_count"] += 1
-                local_row["reasons"].append(
-                    f"{rma_name}: bağımsız RMA arka planı eşleşti ancak GeoRef koordinatları uyuşmadı."
-                )
-                flagged.add(local_name)
+            first_item, second_item = items_by_name[first_name], items_by_name[second_name]
+            conflict_support[first_name].add(_independence_key(second_item))
+            conflict_support[second_name].add(_independence_key(first_item))
+            conflict_partners[first_name].append(second_name)
+            conflict_partners[second_name].append(first_name)
 
-        # Preserve the existing local-chart group consensus: a consistent local
-        # pair can accept its members, but an accepted RMA can independently flag
-        # a local page whose matched background coordinates disagree.
+        accepted_names: set[str] = set()
+        MIN_INDEPENDENT_CONFLICT_GROUPS = 2
         for item in items:
             name = item["filename"]
-            if _is_rma_item(item):
-                continue
             row = reports[name]
-            if name in flagged:
-                continue
-            if row["compatible_count"] > 0:
-                accepted_names.add(name)
-            elif row["review_count"] > 0:
+            support = conflict_support[name]
+            if len(support) >= MIN_INDEPENDENT_CONFLICT_GROUPS:
                 flagged.add(name)
                 row["reasons"].append(
-                    "Güçlü görsel eşleşme bulundu ancak eşleşen noktaların GeoRef koordinatları uyuşmadı."
+                    f"{len(support)} bağımsız chart ailesinden güçlü GeoRef çelişkisi: "
+                    + ", ".join(conflict_partners[name])
                 )
-            elif row["overlap_count"] == 0:
-                accepted_names.add(name)
             else:
-                flagged.add(name)
-                row["reasons"].append(
-                    "Coğrafi örtüşme var ancak güvenilir arka plan eşleşmesi üretilemedi; manuel kontrol gerekli."
-                )
+                accepted_names.add(name)
+                if support:
+                    row["reasons"].append(
+                        "Tek bağımsız aileden çelişki var; ikinci bağımsız doğrulama olmadığından sayfa geçici olarak korundu."
+                    )
+                elif row["uncertain_count"]:
+                    row["reasons"].append(
+                        "Sonuçsuz karşılaştırmalar ret nedeni sayılmadı; sayfa geçici olarak korundu."
+                    )
+                elif row["overlap_count"] == 0:
+                    row["reasons"].append("Coğrafi ROI kesişimi yok; GeoRef sayfası geçici olarak korundu.")
+                else:
+                    row["reasons"].append("Güçlü çelişki saptanmadı; GeoRef sayfası geçici olarak korundu.")
 
         accepted = [item for item in items if item["filename"] in accepted_names]
         for name in flagged:

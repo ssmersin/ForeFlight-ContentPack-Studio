@@ -261,7 +261,13 @@ def _is_rma_item(item: dict) -> bool:
     category = str(metadata.get("category", "")).strip().upper()
     procedure = str(metadata.get("procedure", "")).strip().upper()
     filename = str(item.get("filename", "")).upper()
-    return category == "RMA" or procedure == "RMA" or "RMA" in filename
+    return (
+        category == "RMA"
+        or procedure == "RMA"
+        or procedure.startswith("RADAR MINIMUM ALTITUDES")
+        or "RADAR MINIMUM ALTITUDES" in filename
+        or "RMA" in filename
+    )
 
 
 def _roi_polygon(item: dict) -> list[tuple[float, float]]:

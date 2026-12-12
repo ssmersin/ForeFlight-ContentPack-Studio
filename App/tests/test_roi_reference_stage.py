@@ -266,6 +266,78 @@ class RoiReferenceStageTests(unittest.TestCase):
         self.assertEqual(int(mask[50, 50]), 0)
         self.assertEqual(int(mask[5, 5]), 0)
 
+    def test_background_matching_accepts_same_map_at_different_scales(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            roi = pymupdf.Rect(40, 30, 360, 270)
+            items = []
+            scale_factor = 1.35
+
+            for index, scale in enumerate((1.0, scale_factor), start=1):
+                source = root / f"map_{index}_source.pdf"
+                target = root / f"map_{index}.pdf"
+                doc = pymupdf.open()
+                page = doc.new_page(width=400, height=300)
+                page.draw_rect(page.rect, color=(0.78, 0.68, 0.55), fill=(0.78, 0.68, 0.55))
+                rng = np.random.default_rng(20261212)
+                for _ in range(180):
+                    x = float(rng.uniform(45, 355))
+                    y = float(rng.uniform(35, 265))
+                    px = 200 + (x - 200) * scale
+                    py = 150 + (y - 150) * scale
+                    radius = float(rng.uniform(3, 9)) * scale
+                    color = tuple(float(v) for v in rng.uniform(0.35, 0.82, 3))
+                    page.draw_circle((px, py), radius, color=color, fill=color, width=0.4)
+                    if rng.random() < 0.5:
+                        inner = tuple(max(0.05, min(0.95, v * 0.78)) for v in color)
+                        page.draw_circle((px, py), radius * 0.48,
+                                         color=inner, fill=inner, width=0.3)
+
+                # Deliberately different foreground overlays must not drive the match.
+                page.draw_circle((200, 150), 65 * scale, color=(0.02, 0.02, 0.02), width=2)
+                page.draw_line((50, 150), (350, 150), color=(0.02, 0.02, 0.02), width=2)
+                page.insert_text((80, 90), f"RMA {index} 8400 FT", fontsize=12, color=(0, 0, 0))
+                doc.save(source)
+                doc.close()
+
+                if scale == 1.0:
+                    fit = {
+                        "lon_coef": np.asarray([0.001, 0.0, 29.0]),
+                        "lat_coef": np.asarray([0.0, -0.001, 41.0]),
+                    }
+                else:
+                    fit = {
+                        "lon_coef": np.asarray([
+                            0.001 / scale,
+                            0.0,
+                            29.0 + 0.001 * 200 * (1 - 1 / scale),
+                        ]),
+                        "lat_coef": np.asarray([
+                            0.0,
+                            -0.001 / scale,
+                            41.0 + 0.001 * 150 * (1 / scale - 1),
+                        ]),
+                    }
+                write_geopdf(source, target, fit)
+                geo_doc = pymupdf.open(target)
+                items.append({
+                    "filename": target.name,
+                    "doc": geo_doc,
+                    "page": geo_doc[0],
+                    "roi": roi,
+                    "transform": roi_reference_stage._geo_transform(target),
+                })
+
+            try:
+                result = roi_reference_stage._compare_overlap(items[0], items[1])
+                self.assertTrue(result["compatible"], result["reason"])
+                self.assertGreaterEqual(result["inliers"], roi_reference_stage.MIN_FEATURE_MATCHES)
+                self.assertLessEqual(result["median_error_m"], roi_reference_stage.MAX_OVERLAP_ERROR_M)
+                self.assertLessEqual(result["p90_error_m"], roi_reference_stage.MAX_OVERLAP_P90_M)
+            finally:
+                for item in items:
+                    item["doc"].close()
+
     def test_text_span_regions_are_removed_from_background_mask(self):
         doc = pymupdf.open()
         try:

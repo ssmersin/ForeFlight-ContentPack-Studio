@@ -303,7 +303,11 @@ class RoiReferenceStageTests(unittest.TestCase):
         }
         approach = {
             "filename": "LTBT_Approach_FLIP 3-3 TACAN RWY 31R.pdf",
-            "metadata": {"category": "Approach", "procedure": "TACAN RWY 31R"},
+            "metadata": {
+                "category": "Approach",
+                "procedure": "TACAN RWY 31R",
+                "header_badges": ["DIAGRAM", "APPROACH", "SID", "RMA"],
+            },
         }
         self.assertTrue(roi_reference_stage._is_rma_item(rma))
         self.assertFalse(roi_reference_stage._is_rma_item(approach))
